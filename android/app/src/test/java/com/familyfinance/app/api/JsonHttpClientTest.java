@@ -154,6 +154,32 @@ public final class JsonHttpClientTest {
     }
 
     @Test
+    public void sharedLinkAttemptRoutesUseDemoTokenAndBoundResult() throws Exception {
+        String start = "/demo/plaid/link-attempt/start";
+        String complete = "/demo/plaid/link-attempt/complete";
+        respond(start, 200, "{\"attempt_id\":\"fixture-attempt\",\"link_token\":\"fixture-link\"}");
+        respond(complete, 200, "{\"connection_id\":7}");
+        FamilyFinanceApi demo = FamilyFinanceApi.demo(baseUrl, "synthetic-demo");
+        JSONObject attempt = demo.startBankLink("repair");
+        demo.completeBankLink(attempt.getString("attempt_id"), "fixture-public", "fixture-link-session");
+        JSONObject result = new JSONObject(requestBodies.get(complete));
+        assertEquals("fixture-attempt", result.getString("attempt_id"));
+        assertEquals("fixture-link-session", result.getString("link_session_id"));
+        assertTrue(requestHeaders.get(complete).contains("Bearer synthetic-demo"));
+        assertEquals(Arrays.asList(start, complete), requestOrder);
+    }
+
+    @Test
+    public void bankStatusConnectionIdTakesPrecedenceOverHistoricalAccountRows() throws Exception {
+        String status = "/budget-months/1/bank-status";
+        respond(status, 200, "{\"enabled\":true,\"connected\":true,\"connection_state\":\"connected\","
+                + "\"connection_id\":7,\"accounts\":[{\"plaid_item_id\":7},{\"plaid_item_id\":8}]}");
+        respond("/plaid/sync", 200, "{\"success\":true}");
+        new FamilyFinanceApi(baseUrl, "fixture-session").syncAvailableBankData(1);
+        assertEquals(Arrays.asList(status, "/plaid/sync:7:balance", "/plaid/sync:7:transaction", status), requestOrder);
+    }
+
+    @Test
     public void ordinaryBillEditPreservesItsExistingFundButExplicitUnlinkSendsNull() throws Exception {
         JSONObject unchanged = FamilyFinanceApi.expectedBillUpdatePayload("Annual bill", 10000, "2026-10-01", true, 7, false);
         assertFalse(unchanged.has("reserve_fund_id"));

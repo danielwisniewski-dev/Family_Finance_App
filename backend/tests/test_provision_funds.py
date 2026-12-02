@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from backend.tests.legacy_fixture import legacy_household, legacy_session
 from backend.app import migrations
 from backend.app.bank_data import bank_status
 from backend.app.db import BudgetRepository
@@ -200,12 +201,12 @@ class ProvisionMigrationTests(unittest.TestCase):
                                     RuntimeSettings(hosted=True, setup_code="s"*40, encryption_key="k"*40))
             with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:3]):
                 repo.initialize()
-            household = repo.create_household("Synthetic existing household", [{"name": "Existing member", "username": "fixture", "password": "synthetic-passphrase"}])
+            household = legacy_household(repo, "Synthetic existing household", [{"name": "Existing member", "username": "fixture", "password": "synthetic-passphrase"}])
             month = repo.create_budget_month(household_id=household, month="2026-02")
             account = repo.add_cash_account(budget_month_id=month, name="Existing account", account_type="checking", balance_cents=123_456)
             group = repo.add_budget_group(budget_month_id=month, name="Existing group")
             category = repo.add_category(budget_group_id=group, name="Existing provision", planned_cents=12_300)
-            auth = repo.authenticate_local_user("fixture", "synthetic-passphrase")
+            token = legacy_session(repo, "fixture")
             repo.store_plaid_access_token("synthetic-token-reference", "synthetic-access-value")
             with repo.connect() as connection:
                 connection.execute("INSERT INTO manual_spending(budget_category_id,amount_cents,occurred_on,note) VALUES (?,?,?,?)", (category, 123, "2026-02-05", "Existing synthetic expense"))
@@ -221,8 +222,10 @@ class ProvisionMigrationTests(unittest.TestCase):
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM reserve_funds").fetchone()[0], 0)
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM reserve_entries").fetchone()[0], 0)
                 self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+            role = columns["users"].index("role")
+            before["users"] = [row[:role] + ("owner",) + row[role+1:] for row in before["users"]]
             self.assertEqual(before, after)
-            self.assertIsNotNone(repo.auth_context_for_token(auth["token"]))
+            self.assertIsNotNone(repo.auth_context_for_token(token))
             self.assertEqual(repo.retrieve_plaid_access_token("synthetic-token-reference"), "synthetic-access-value")
             self.assertEqual(repo.list_accounts(month)[0].id, account)
 

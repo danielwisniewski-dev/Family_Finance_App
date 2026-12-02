@@ -17,12 +17,14 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.OutputStream;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.BooleanSupplier;
 
 public final class FamilyFinanceApi {
     private final JsonHttpClient client;
@@ -96,6 +98,69 @@ public final class FamilyFinanceApi {
 
     public JSONObject getAccountSettings() throws ApiException {
         return client.get("/settings/account");
+    }
+
+    public JSONObject previewInvitation(String code) throws ApiException, JSONException {
+        return client.post("/invitations/preview", new JSONObject().put("code", code));
+    }
+
+    public JSONObject redeemInvitation(JSONObject details) throws ApiException {
+        return client.post("/invitations/redeem", details);
+    }
+
+    public void recoverPassword(String code, String password) throws ApiException, JSONException {
+        client.post("/auth/recover", new JSONObject().put("code", code).put("password", password));
+    }
+
+    public JSONObject getHouseholdManagement() throws ApiException {
+        return client.get("/household/management");
+    }
+
+    public JSONObject issueHouseholdInvitation() throws ApiException {
+        return client.post("/household/invitations", new JSONObject());
+    }
+
+    public void revokeHouseholdInvitation(String id) throws ApiException, JSONException {
+        client.post("/household/invitations/revoke", new JSONObject().put("id", id));
+    }
+
+    public void changeHouseholdMembership(int memberId, boolean transfer) throws ApiException, JSONException {
+        client.post("/household/members/" + (transfer ? "transfer" : "remove"),
+                new JSONObject().put("member_id", memberId));
+    }
+
+    public void revokeSessions() throws ApiException {
+        client.post("/auth/revoke-sessions", new JSONObject());
+    }
+
+    public void updateIdentifiers(String username, String email, String password) throws ApiException, JSONException {
+        client.post("/settings/identifiers", new JSONObject().put("username", username)
+                .put("email", email).put("password", password));
+    }
+
+    public void exportHousehold(OutputStream output, BooleanSupplier active) throws ApiException {
+        client.download("/household/export", output, active);
+    }
+
+    public void closeHousehold(String password) throws ApiException, JSONException {
+        client.post("/household/close", new JSONObject().put("confirm", true).put("password", password));
+    }
+
+    public JSONObject startBankLink(String purpose) throws ApiException, JSONException {
+        return client.post("/plaid/link-attempt/start", new JSONObject().put("purpose", purpose));
+    }
+
+    public void completeBankLink(String id, String publicToken, String linkSessionId) throws ApiException, JSONException {
+        client.post("/plaid/link-attempt/complete", new JSONObject().put("attempt_id", id)
+                .put("public_token", publicToken).put("link_session_id", linkSessionId));
+    }
+
+    public void cancelBankLink(String id) throws ApiException, JSONException {
+        client.post("/plaid/link-attempt/cancel", new JSONObject().put("attempt_id", id));
+    }
+
+    public void disconnectBank(int id) throws ApiException, JSONException {
+        client.post("/plaid/disconnect", new JSONObject().put("connection_id", id).put("confirm", true));
     }
 
     public AppDiagnostics getDiagnostics() throws ApiException {
@@ -468,12 +533,18 @@ public final class FamilyFinanceApi {
         }
         Set<Integer> itemIds = new LinkedHashSet<>();
         if (status.optInt("connection_id") > 0) itemIds.add(status.optInt("connection_id"));
+        if (status.has("connection_state")) {
+            if (!status.optBoolean("connected") || itemIds.isEmpty()) {
+                throw new ApiException("Connect your bank in Accounts / Settings before checking bank data.");
+            }
+            return itemIds;
+        }
         JSONArray accounts = status.optJSONArray("accounts");
         if (accounts != null) for (int i = 0; i < accounts.length(); i++) {
             JSONObject account = accounts.optJSONObject(i);
             if (account != null && account.optInt("plaid_item_id") > 0) itemIds.add(account.optInt("plaid_item_id"));
         }
-        if (itemIds.isEmpty()) throw new ApiException("Connect USAA in Accounts / Settings before syncing bank data.");
+        if (itemIds.isEmpty()) throw new ApiException("Connect your bank in Accounts / Settings before syncing bank data.");
         return itemIds;
     }
 
@@ -497,7 +568,7 @@ public final class FamilyFinanceApi {
                 status = BankRefreshStatus.combine(status, itemStatus);
                 if (itemStatus.isFailed()) return itemStatus;
                 if (!response.optBoolean("success") && !"unknown".equals(itemStatus.state)) {
-                    throw new ApiException(itemStatus.message.isEmpty() ? "USAA could not be asked for fresh data." : itemStatus.message);
+                    throw new ApiException(itemStatus.message.isEmpty() ? "Your bank could not be asked for fresh data." : itemStatus.message);
                 }
             }
             if (progress != null) progress.accept(status);
@@ -772,19 +843,7 @@ public final class FamilyFinanceApi {
             throw new ApiException("Bank connection status is unavailable. Please retry this update.");
         }
         if (status.optBoolean("enabled")) {
-            Set<Integer> itemIds = new LinkedHashSet<>();
-            if (status.optInt("connection_id") > 0) itemIds.add(status.optInt("connection_id"));
-            JSONArray accounts = status.optJSONArray("accounts");
-            if (accounts != null) {
-                for (int i = 0; i < accounts.length(); i++) {
-                    JSONObject account = accounts.optJSONObject(i);
-                    if (account != null && account.optInt("plaid_item_id") > 0) {
-                        itemIds.add(account.optInt("plaid_item_id"));
-                    }
-                }
-            }
-            if (itemIds.isEmpty()) throw new ApiException("Connect USAA in Accounts / Settings before using bank cash.");
-            for (int itemId : itemIds) {
+            for (int itemId : bankConnectionIds(status)) {
                 syncPlaid(itemId, "balance");
                 syncPlaid(itemId, "transaction");
             }

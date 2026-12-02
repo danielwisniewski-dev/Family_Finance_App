@@ -92,14 +92,24 @@ class ApiHandler(BaseHTTPRequestHandler):
                 status = self.repository.setup_status(self.optional_auth())
                 status["setup_code_required"] = self.repository.settings.hosted
                 status["bank_linking_enabled"] = self.repository.settings.plaid_enabled or not self.repository.settings.hosted
+                status["invitation_entry_enabled"] = self.repository.settings.enrollment_enabled
+                status["recovery_entry_enabled"] = not getattr(self, "is_demo", False)
                 self.send_json(status)
+                return
+            if parsed.path == "/household/management":
+                auth = self.require_auth()
+                self.send_json(self.repository.list_household_management(auth["household_id"], auth["user_id"]))
+                return
+            if parsed.path == "/household/export":
+                auth = self.require_auth()
+                self.send_json(self.repository.export_household(auth["household_id"], auth["user_id"]))
                 return
             if resource_path(parsed.path, "budget-months", "bank-status"):
                 auth = self.require_auth()
                 month_id = int(parsed.path.split("/")[2])
                 self.repository.require_budget_month_access(month_id, auth["household_id"])
                 from .bank_data import bank_status
-                self.send_json(bank_status(self.repository, month_id))
+                self.send_json(bank_status(self.repository, month_id, auth=auth))
                 return
             if parsed.path == "/settings/account":
                 auth = self.require_auth()
@@ -107,7 +117,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/payday-schedules":
                 auth = self.require_auth()
-                self.send_json(self.repository.list_payday_schedules(auth["household_id"], household_today()))
+                self.send_json(self.repository.list_payday_schedules(auth["household_id"], household_today(auth["household"]["timezone"])))
                 return
             if parsed.path == "/app/diagnostics":
                 auth = self.require_auth()
@@ -122,7 +132,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 budget_month_id = int(parsed.path.split("/")[2])
                 self.repository.require_budget_month_access(budget_month_id, auth["household_id"])
                 query = parse_qs(parsed.query)
-                today = parse_date(query.get("today", [household_today().isoformat()])[0])
+                today = parse_date(query.get("today", [household_today(auth["household"]["timezone"]).isoformat()])[0])
                 summary = self.repository.get_summary(budget_month_id, today)
                 self.send_json(summary_to_dict(summary))
                 return
@@ -131,7 +141,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 budget_month_id = int(parsed.path.split("/")[2])
                 self.repository.require_budget_month_access(budget_month_id, auth["household_id"])
                 query = parse_qs(parsed.query)
-                today = parse_date(query.get("today", [household_today().isoformat()])[0])
+                today = parse_date(query.get("today", [household_today(auth["household"]["timezone"]).isoformat()])[0])
                 self.send_json(self.repository.get_budget_detail(budget_month_id, today))
                 return
             if resource_path(parsed.path, "budget-months", "accounts"):
@@ -237,6 +247,60 @@ class ApiHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         try:
             payload = self.read_json()
+            if parsed.path in {"/invitations/preview", "/invitations/redeem", "/auth/recover"}:
+                if "Authorization" in self.headers:
+                    raise UnauthorizedError("Authentication required")
+                purpose = "recovery" if parsed.path == "/auth/recover" else "invitation"
+                self.repository.consume_auth_attempt(purpose + "-global", limit=40, window=300)
+                code = payload.get("code")
+                try:
+                    if parsed.path.endswith("/preview"):
+                        self.send_json(self.repository.preview_invitation(code))
+                    elif parsed.path.endswith("/redeem"):
+                        self.send_json(self.repository.redeem_invitation(payload), status=HTTPStatus.CREATED)
+                    else:
+                        self.repository.redeem_recovery(code, payload.get("password"))
+                        self.send_json({"ok": True})
+                except PermissionError:
+                    self.repository.record_access_rejection(purpose)
+                    raise
+                return
+            if parsed.path == "/household/invitations":
+                auth = self.require_auth()
+                self.repository.consume_auth_attempt("issue-invite:" + str(auth["household_id"]), limit=8)
+                self.send_json(self.repository.issue_access_code("join", household_id=auth["household_id"],
+                               actor=auth["user_id"]), status=HTTPStatus.CREATED)
+                return
+            if parsed.path == "/household/invitations/revoke":
+                auth = self.require_auth()
+                self.repository.revoke_access_code(payload.get("id"), household_id=auth["household_id"],
+                                                   actor=auth["user_id"])
+                self.send_json({"ok": True})
+                return
+            if parsed.path in {"/household/members/remove", "/household/members/transfer"}:
+                auth = self.require_auth()
+                self.repository.change_membership(auth["household_id"], auth["user_id"],
+                    require_int(payload, "member_id"), parsed.path.rsplit("/", 1)[1])
+                self.send_json({"ok": True})
+                return
+            if parsed.path == "/auth/revoke-sessions":
+                auth = self.require_auth()
+                self.repository.revoke_member_sessions(auth["household_id"], auth["user_id"])
+                self.send_json({"ok": True})
+                return
+            if parsed.path == "/household/close":
+                auth = self.require_auth()
+                if payload.get("confirm") is not True:
+                    raise ValueError("Confirm that closing the household will remove everyone's access")
+                self.repository.close_household(auth["household_id"], auth["user_id"], payload.get("password"))
+                self.send_json({"ok": True})
+                return
+            if parsed.path == "/settings/identifiers":
+                auth = self.require_auth()
+                self.repository.update_login_identifiers(auth["household_id"], auth["user_id"],
+                    payload.get("username"), payload.get("email"), payload.get("password"))
+                self.send_json({"ok": True})
+                return
             if re.fullmatch(r"/budget-months/\d+/funds/setup", parsed.path):
                 auth = self.require_auth()
                 month_id = int(parsed.path.split("/")[2])
@@ -324,7 +388,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 result = self.repository.create_starter_budget_for_current_month(
                     household_id=auth["household_id"],
                     actor_user_id=auth["user_id"],
-                    today=parse_date(payload.get("today", household_today().isoformat())),
+                    today=parse_date(payload.get("today", household_today(auth["household"]["timezone"]).isoformat())),
                     next_payday=parse_date(payload["next_payday"]) if payload.get("next_payday") else None,
                 )
                 self.send_json(result, status=HTTPStatus.CREATED)
@@ -441,7 +505,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self.repository.require_category_access(to_category_id, auth["household_id"])
                 summary = self.repository.get_summary(
                     budget_month_id,
-                    parse_date(payload.get("today", household_today().isoformat())),
+                    parse_date(payload.get("today", household_today(auth["household"]["timezone"]).isoformat())),
                 )
                 coach_response = self.coach_service.suggest_budget_change(
                     summary=summary,
@@ -482,17 +546,39 @@ class ApiHandler(BaseHTTPRequestHandler):
                 from .bank_data import reconcile_bank
                 self.send_json(reconcile_bank(self.repository, month_id, payload.get("revision")))
                 return
+            if parsed.path in {"/plaid/link-attempt/start", "/plaid/link-attempt/complete", "/plaid/link-attempt/cancel", "/plaid/disconnect"}:
+                auth = self.require_auth()
+                from .bank_lifecycle import BankLifecycleMixin
+                if not isinstance(self.plaid_service, BankLifecycleMixin):
+                    raise PermissionError("Bank connections are unavailable on this backend")
+                if parsed.path.endswith("/start"):
+                    result = self.plaid_service.start_bank_link(auth, payload.get("purpose"))
+                elif parsed.path.endswith("/complete"):
+                    result = self.plaid_service.complete_bank_link(auth, payload.get("attempt_id"),
+                        payload.get("public_token"), payload.get("link_session_id"))
+                elif parsed.path.endswith("/cancel"):
+                    result = self.plaid_service.cancel_bank_link(auth, payload.get("attempt_id"))
+                else:
+                    if payload.get("confirm") is not True:
+                        raise ValueError("Confirm that you want to disconnect the bank")
+                    result = self.plaid_service.disconnect_bank(auth, require_int(payload, "connection_id"))
+                self.send_json(result)
+                return
             if parsed.path == "/plaid/link-token":
                 auth = self.require_auth()
-                link_token = self.plaid_service.create_link_token(
-                    household_id=auth["household_id"],
-                )
+                legacy_repair = getattr(self.plaid_service, "legacy_repair_token", None)
+                if legacy_repair and not getattr(self, "is_demo", False):
+                    link_token = legacy_repair(auth)
+                else:
+                    link_token = self.plaid_service.create_link_token(household_id=auth["household_id"])
                 self.send_json(link_token_to_dict(link_token), status=HTTPStatus.CREATED)
                 return
             if parsed.path == "/plaid/exchange-public-token":
                 auth = self.require_auth()
                 budget_month_id = require_int(payload, "budget_month_id")
                 self.repository.require_budget_month_access(budget_month_id, auth["household_id"])
+                if self.repository.settings.hosted and not getattr(self, "is_demo", False):
+                    raise PermissionError("Update Ledger to connect a new bank")
                 result = self.plaid_service.exchange_public_token(
                     household_id=auth["household_id"],
                     budget_month_id=budget_month_id,
@@ -697,7 +783,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 moved_to = payload["moved_to"]
                 self.repository.move_scheduled_payday(
                     auth["household_id"], int(parsed.path.split("/")[2]), parse_date(payload["original_date"]),
-                    parse_date(moved_to) if moved_to is not None else None, household_today(), auth["user_id"],
+                    parse_date(moved_to) if moved_to is not None else None, household_today(auth["household"]["timezone"]), auth["user_id"],
                 )
                 self.send_json({"ok": True})
                 return
@@ -744,6 +830,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if resource_path(parsed.path, "transactions", "bill-budget"):
                 auth = self.require_auth()
                 transaction_id = int(parsed.path.split("/")[2])
+                self.repository.require_transaction_access(transaction_id, auth["household_id"])
                 confirmed = payload.get("confirmed")
                 if "confirmed" in payload and not isinstance(confirmed, dict):
                     raise ValueError("Confirm a current bill budget preview.")
@@ -1160,6 +1247,7 @@ def validate_text_fields(payload: dict[str, Any]) -> None:
         "username", "email", "password", "household_name", "name", "display_name", "role",
         "current_password", "new_password", "month", "kind", "note", "purpose",
         "urgency", "public_token", "sync_type", "merchant_match_text", "source", "reason",
+        "code", "attempt_id", "link_session_id", "timezone",
     }
     for key in text_fields & payload.keys():
         if payload[key] is not None and not isinstance(payload[key], str):

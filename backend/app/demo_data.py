@@ -36,7 +36,8 @@ def create_demo_context(db_path: Path, today: date | None = None) -> DemoContext
     db_path.parent.mkdir(parents=True, exist_ok=True)
     db_path.touch(exist_ok=False)
     repository = BudgetRepository(db_path, RuntimeSettings(hosted=True, plaid_enabled=True,
-        setup_code=secrets.token_urlsafe(40), encryption_key=secrets.token_urlsafe(40), session_seconds=8 * 60 * 60))
+        setup_code=secrets.token_urlsafe(40), encryption_key=secrets.token_urlsafe(40), session_seconds=8 * 60 * 60,
+        new_bank_links_enabled=True, approved_institutions=frozenset({"demo-bank"})))
     repository.initialize()
     password = secrets.token_urlsafe(32)
     household = repository.create_household("Morgan Demo Household", spouses=(
@@ -45,6 +46,7 @@ def create_demo_context(db_path: Path, today: date | None = None) -> DemoContext
     ))
     with repository.connect() as connection:
         user_id = connection.execute("SELECT id FROM users WHERE username='alex-demo'").fetchone()[0]
+    repository.set_approved_institution(household, "demo-bank")
     month = repository.create_budget_month(household_id=household, month=today.strftime("%Y-%m"))
     paycheck_income = repository.add_income(budget_month_id=month, name="Alex's paychecks", kind="main", planned_cents=320_000)
     repository.add_income(budget_month_id=month, name="Jamie's paychecks", kind="main", planned_cents=200_000)
@@ -94,7 +96,10 @@ def create_demo_context(db_path: Path, today: date | None = None) -> DemoContext
         connection.execute("INSERT INTO bank_sync_state(plaid_item_id,environment) VALUES (?,'production')", (item,))
     if not service.sync_balances(item).success:
         raise RuntimeError("Demo account fixture could not be imported")
-    backing = next(a.id for a in repository.list_accounts(month) if a.plaid_account_id == "demo-bills")
+    accounts = {account.plaid_account_id: account.id for account in repository.list_accounts(month)}
+    repository.set_account_included(accounts["demo-spending"], True)
+    repository.set_account_included(accounts["demo-bills"], True)
+    backing = accounts["demo-bills"]
     funds = {}
     for name, planned, target, amount, breakdown in (
         ("Car Repairs", 10_000, 120_000, 80_000, ({"name": "Tires and maintenance", "annual_cents": 120_000},)),

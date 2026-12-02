@@ -23,4 +23,17 @@ public final class SecureSessionStoreTest {
         store.clear();
         assertEquals("", store.load("https://household.example"));
     }
+
+    @Test
+    public void pendingBankResultSurvivesRecreationOnlyUnderItsOriginalSession() {
+        String origin = "https://household.example";
+        SecureSessionStore original = new SecureSessionStore(getContext(), "bank_attempt_test");
+        original.clear();
+        assertTrue(original.saveBankAttempt("synthetic-link-result", origin, "fixture-A-session"));
+        SecureSessionStore reopened = new SecureSessionStore(getContext(), "bank_attempt_test");
+        assertEquals("synthetic-link-result", reopened.loadBankAttempt(origin, "fixture-A-session"));
+        assertEquals("", reopened.loadBankAttempt(origin, "fixture-B-session"));
+        assertEquals("", original.loadBankAttempt(origin, "fixture-A-session"));
+        original.clear();
+    }
 }

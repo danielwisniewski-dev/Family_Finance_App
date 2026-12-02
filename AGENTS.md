@@ -8,6 +8,12 @@ The backend is the source of truth for money, budget, account, transaction, and 
 
 For broader product direction, read `docs/project-plan.md`.
 
+## Multi-household upgrade
+
+For this milestone, follow the [multi-household build plan](docs/multi-household-build-plan.md) on the prepared `codex/multi-household-upgrade` branch. Daniel is the trusted operator of one shared service. Enrollment is invite-only. Each household may authorize one bank connection and select multiple eligible checking and savings accounts on it. Preserve the existing USAA household and its authorization.
+
+Build from Ledger 0.9.0 (Android code 9, backend schema 9). Include payday schedules and their date overrides, bill-budget matching, and device reminders in household and demo isolation tests. Use one feature branch and one PR for the entire milestone. Verify the running production revision and schema before release. Production deployment, signed distribution, live linking, and any paid upgrade require separate approval.
+
 ## Demo Mode Parity
 
 Demo mode is a maintained app feature, not a disposable showcase. Read `docs/demo-mode-plan.md` when changing a user-facing feature, API contract, financial rule, bank-provider contract, schema, authentication/session handling, or date/month behavior.

@@ -303,8 +303,10 @@ def demo_routes(method):
                         handler.read_json()
                         manager.retire(token)
                         handler.send_json({"ok": True})
-                    elif path in {"/demo/auth/login", "/demo/setup/initialize", "/demo/settings/password"}:
-                        handler.send_error_json(HTTPStatus.FORBIDDEN, "Leave demo mode to manage your real login.")
+                    elif (path in {"/demo/auth/login", "/demo/setup/initialize", "/demo/settings/password",
+                                   "/demo/auth/recover", "/demo/auth/revoke-sessions", "/demo/settings/identifiers"}
+                          or path.startswith(("/demo/invitations/", "/demo/household/"))):
+                        handler.send_error_json(HTTPStatus.FORBIDDEN, "Leave demo mode to manage real accounts and invitations.")
                     else:
                         method(handler)
                 finally:

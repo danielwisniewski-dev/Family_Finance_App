@@ -14,6 +14,7 @@ from dataclasses import replace
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+from backend.tests.legacy_fixture import legacy_household, legacy_session
 from backend.app.bank_data import bank_status
 from backend.app import migrations
 from backend.app.dates import household_today
@@ -378,7 +379,7 @@ class BankRefreshMigrationTests(unittest.TestCase):
                 RuntimeSettings(hosted=True, setup_code="s"*40, encryption_key="k"*40))
             with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:4]):
                 repo.initialize()
-            household = repo.create_household("Synthetic existing v4 household", [
+            household = legacy_household(repo, "Synthetic existing v4 household", [
                 {"name": "Existing member", "username": "existing-v4", "password": "synthetic-v4-password"}])
             today = household_today()
             month = repo.create_budget_month(household_id=household, month=today.strftime("%Y-%m"))
@@ -399,7 +400,7 @@ class BankRefreshMigrationTests(unittest.TestCase):
                      "occurred_on": today.isoformat(), "note": "", "actor_user_id": None})
                 connection.execute("""INSERT INTO reserve_entries(fund_id,operation_id,budget_month_id,kind,amount_cents,occurred_on)
                     VALUES (?,?,?,'contribution',1000,?)""", (fund_id, operation, month, today.isoformat()))
-            auth = repo.authenticate_local_user(login="existing-v4", password="synthetic-v4-password")
+            token = legacy_session(repo, "existing-v4")
             with repo.connect() as connection:
                 connection.execute("""INSERT INTO bank_sync_state(plaid_item_id,environment,balance_checked_at,
                     transactions_checked_at,transactions_updated_at,history_complete,balance_error,transaction_error)
@@ -418,10 +419,12 @@ class BankRefreshMigrationTests(unittest.TestCase):
                 for field in ("refresh_requested_at", "refresh_checked_at", "refresh_baseline_updated_at", "refresh_next_allowed_at", "refresh_error_code"):
                     self.assertIsNone(row[field])
                 self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+            role = columns["users"].index("role")
+            before["users"] = [row[:role] + ("owner",) + row[role+1:] for row in before["users"]]
             self.assertEqual(before, after)
             self.assertEqual(repo.get_funds(month)["funds"][0]["balance_cents"], 1_000)
             self.assertEqual(repo.retrieve_plaid_access_token("synthetic-existing-reference"), "synthetic-existing-token")
-            self.assertIsNotNone(repo.auth_context_for_token(auth["token"]))
+            self.assertIsNotNone(repo.auth_context_for_token(token))
 
 
 if __name__ == "__main__":

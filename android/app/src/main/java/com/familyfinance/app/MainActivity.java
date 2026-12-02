@@ -74,10 +74,10 @@ import com.familyfinance.app.state.SelectedCategoryAssigner;
 import com.familyfinance.app.state.TransactionReviewState;
 import com.familyfinance.app.ui.CelebrationOverlay;
 import com.familyfinance.app.ui.HouseholdIllustrationView;
-import com.plaid.link.Plaid;
-import com.plaid.link.PlaidHandler;
+import com.plaid.link.OpenPlaidLink;
 import com.plaid.link.configuration.LinkTokenConfiguration;
-import com.plaid.link.result.LinkResultHandler;
+import com.plaid.link.result.LinkResult;
+import com.plaid.link.result.LinkSuccess;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -97,7 +97,7 @@ import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 
-import kotlin.Unit;
+import java.io.OutputStream;
 
 public final class MainActivity extends Activity {
     static final String PREFS = "family_finance";
@@ -159,10 +159,11 @@ public final class MainActivity extends Activity {
     private List<MerchantRule> merchantRules = new ArrayList<>();
     private List<NotificationEvent> notifications = new ArrayList<>();
     private int unreadNotificationCount;
-    private PlaidHandler plaidHandler;
-    private long plaidGeneration;
+    private int exportRequestCode;
+    private long exportGeneration;
+    private String householdTimezone = "";
+    private final OpenPlaidLink plaidLink = new OpenPlaidLink();
     private JSONObject bankStatus = new JSONObject();
-    private boolean repairingBank;
     private boolean reviewingQueue;
     private String currentScreen = "";
     private volatile boolean destroyed;
@@ -176,37 +177,10 @@ public final class MainActivity extends Activity {
     private String automaticSyncError = "";
     private TextView dashboardSyncLabel;
     private LinearLayout dashboardSyncNotice;
-    private final LinkResultHandler plaidResultHandler = new LinkResultHandler(
-            linkSuccess -> {
-                if (demoMode || !sessionGeneration.accepts(plaidGeneration)) return Unit.INSTANCE;
-                if (repairingBank) {
-                    repairingBank = false;
-                    syncPlaidItems();
-                    return Unit.INSTANCE;
-                }
-                String publicToken = linkSuccess.getPublicToken();
-                if (publicToken == null || publicToken.trim().isEmpty()) {
-                    toast("Plaid Link did not return a public token.");
-                    return Unit.INSTANCE;
-                }
-                exchangePlaidPublicToken(publicToken);
-                return Unit.INSTANCE;
-            },
-            linkExit -> {
-                if (demoMode || !sessionGeneration.accepts(plaidGeneration)) return Unit.INSTANCE;
-                String message = linkExit.getError() == null ? "Plaid Link was cancelled."
-                        : "Plaid Link could not finish. Retry or reconnect in Settings.";
-                showSettings();
-                toast(message);
-                return Unit.INSTANCE;
-            }
-    );
-
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         headingFont = getResources().getFont(R.font.heading);
-        repairingBank = savedInstanceState != null && savedInstanceState.getBoolean("repairingBank", false);
         if (!BuildConfig.DEBUG) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         demoStore = new DemoModeStore(this);
         dailyReminder = new DailyReminder(this);
@@ -264,13 +238,18 @@ public final class MainActivity extends Activity {
         final FamilyFinanceApi api;
         final SharedPreferences preferences;
         final int monthId;
-        RequestScope(long generation, FamilyFinanceApi api, SharedPreferences preferences, int monthId) {
-            this.generation = generation; this.api = api; this.preferences = preferences; this.monthId = monthId;
+        final String monthPreferenceKey;
+        RequestScope(long generation, FamilyFinanceApi api, SharedPreferences preferences, int monthId, String monthPreferenceKey) {
+            this.generation = generation;
+            this.api = api;
+            this.preferences = preferences;
+            this.monthId = monthId;
+            this.monthPreferenceKey = monthPreferenceKey;
         }
     }
 
     private void executeForSession(Runnable operation) {
-        RequestScope captured = new RequestScope(sessionGeneration.current(), api, preferences(), budgetMonthId);
+        RequestScope captured = new RequestScope(sessionGeneration.current(), api, preferences(), budgetMonthId, monthPreferenceKey());
         executor.execute(() -> {
             if (!sessionGeneration.accepts(captured.generation) || destroyed) return;
             requestScope.set(captured);
@@ -281,6 +260,7 @@ public final class MainActivity extends Activity {
 
     private void advanceSession() {
         sessionGeneration.advance();
+        exportRequestCode = 0;
         executor.shutdownNow();
         // A slow abandoned demo request must not hold the restored real UI in its queue.
         executor = Executors.newSingleThreadExecutor();
@@ -350,15 +330,37 @@ public final class MainActivity extends Activity {
     }
 
     @Override
-    protected void onSaveInstanceState(Bundle outState) {
-        super.onSaveInstanceState(outState);
-        outState.putBoolean("repairingBank", repairingBank);
-    }
-
-    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        plaidResultHandler.onActivityResult(requestCode, resultCode, data);
+        if (exportRequestCode != 0 && requestCode == exportRequestCode) {
+            exportRequestCode = 0;
+            if (sessionGeneration.accepts(exportGeneration) && resultCode == RESULT_OK && data != null && data.getData() != null) {
+                saveHouseholdExport(data.getData());
+            }
+            return;
+        }
+        if (demoMode || requestCode < 10000) return;
+        JSONObject attempt = savedBankAttempt();
+        if (attempt == null || attempt.optInt("request_code") != requestCode) return;
+        LinkResult result = plaidLink.parseResult(resultCode, data);
+        if (result instanceof LinkSuccess) {
+            LinkSuccess success = (LinkSuccess) result;
+            rememberBankResult(attempt, success.getPublicToken(), success.getMetadata().getLinkSessionId());
+        } else {
+            cancelPendingBankLink(attempt);
+        }
+    }
+
+    private String monthPreferenceKey() {
+        return demoMode ? "budget_month_id" : "selected_budget_month:" + baseUrl + ":" + householdId + ":" + currentUserId;
+    }
+
+    private LocalDate householdDate() {
+        try {
+            return LocalDate.now(ZoneId.of(householdTimezone));
+        } catch (java.time.DateTimeException exception) {
+            return LocalDate.now();
+        }
     }
 
     private void loadPreferences() {
@@ -374,7 +376,6 @@ public final class MainActivity extends Activity {
                     .remove("auth_token").remove("current_user_id").remove("current_user_name")
                     .remove("household_id").remove("household_name").remove("session_expires_at").apply();
         }
-        budgetMonthId = prefs.getInt("budget_month_id", DEFAULT_BUDGET_MONTH_ID);
         // Legacy plaintext tokens are deliberately discarded; a fresh login encrypts the new session.
         if (prefs.contains("auth_token")) prefs.edit().remove("auth_token").commit();
         authToken = secureSession().load(baseUrl);
@@ -382,6 +383,16 @@ public final class MainActivity extends Activity {
         householdId = prefs.getInt("household_id", 0);
         currentUserName = prefs.getString("current_user_name", "");
         householdName = prefs.getString("household_name", "");
+        householdTimezone = prefs.getString("household_timezone", "");
+        if (!demoMode && prefs.contains("budget_month_id")) {
+            SharedPreferences.Editor migration = prefs.edit().remove("budget_month_id");
+            if (!authToken.isEmpty() && householdId > 0 && currentUserId > 0 && !prefs.contains(monthPreferenceKey())) {
+                migration.putInt(monthPreferenceKey(), prefs.getInt("budget_month_id", DEFAULT_BUDGET_MONTH_ID));
+            }
+            migration.commit();
+        }
+        budgetMonthId = authToken.isEmpty() ? DEFAULT_BUDGET_MONTH_ID
+                : prefs.getInt(monthPreferenceKey(), DEFAULT_BUDGET_MONTH_ID);
         api = demoMode ? FamilyFinanceApi.demo(baseUrl, authToken) : new FamilyFinanceApi(baseUrl, authToken);
         dailyReminder.sessionChanged(!authToken.isEmpty());
     }
@@ -390,7 +401,7 @@ public final class MainActivity extends Activity {
         RequestScope scope = requestScope.get();
         if (scope != null) {
             if (sessionGeneration.accepts(scope.generation)) {
-                scope.preferences.edit().putInt("budget_month_id", newBudgetMonthId).apply();
+                scope.preferences.edit().putInt(scope.monthPreferenceKey, newBudgetMonthId).apply();
                 postIfActive(this::loadPreferences);
             }
             return;
@@ -400,16 +411,14 @@ public final class MainActivity extends Activity {
             clearSession();
             newBudgetMonthId = DEFAULT_BUDGET_MONTH_ID;
         }
-        preferences()
-                .edit()
-                .putString("base_url", newBaseUrl)
-                .putInt("budget_month_id", newBudgetMonthId)
-                .apply();
+        SharedPreferences.Editor update = preferences().edit().putString("base_url", newBaseUrl);
+        if (!authToken.isEmpty()) update.putInt(monthPreferenceKey(), newBudgetMonthId);
+        update.apply();
         loadPreferences();
     }
 
     private boolean saveAuthSession(String token, JSONObject user, JSONObject household, long expiresAt) {
-        if (!secureSession().save(token, baseUrl)) {
+        if (token.isEmpty() || user == null || household == null || !secureSession().save(token, baseUrl)) {
             showLogin("The phone could not securely save your session. Please try logging in again.");
             return false;
         }
@@ -420,6 +429,7 @@ public final class MainActivity extends Activity {
                 .putString("current_user_name", user.optString("name"))
                 .putInt("household_id", household.optInt("id"))
                 .putString("household_name", household.optString("name"))
+                .putString("household_timezone", household.optString("timezone", ""))
                 .putLong("session_expires_at", expiresAt)
                 .apply();
         loadPreferences();
@@ -452,6 +462,7 @@ public final class MainActivity extends Activity {
                 .remove("current_user_name")
                 .remove("household_id")
                 .remove("household_name")
+                .remove("household_timezone")
                 .remove("session_expires_at")
                 .apply();
         loadPreferences();
@@ -492,6 +503,14 @@ public final class MainActivity extends Activity {
         }
         executeForSession(() -> {
             try {
+                if (householdTimezone.isEmpty()) {
+                    JSONObject household = currentApi().getAccountSettings().optJSONObject("household");
+                    String loadedTimezone = household == null ? "" : household.optString("timezone");
+                    if (!loadedTimezone.isEmpty()) postIfActive(() -> {
+                        householdTimezone = loadedTimezone;
+                        preferences().edit().putString("household_timezone", loadedTimezone).apply();
+                    });
+                }
                 List<BudgetMonth> loadedBudgetMonths = currentApi().getBudgetMonths();
                 if (loadedBudgetMonths.isEmpty()) {
                     postIfActive(() -> {
@@ -638,14 +657,12 @@ public final class MainActivity extends Activity {
         EditText householdInput = new EditText(this);
         householdInput.setHint("Household name");
         householdInput.setSingleLine(true);
-        householdInput.setText("Daniel and Kara");
         root.addView(householdInput);
 
         addSection("Primary local user");
         EditText danielName = new EditText(this);
-        danielName.setHint("Display name");
         danielName.setSingleLine(true);
-        danielName.setText("Daniel");
+        danielName.setHint("First owner’s name");
         root.addView(danielName);
         EditText danielUsername = new EditText(this);
         danielUsername.setHint("Username");
@@ -661,11 +678,10 @@ public final class MainActivity extends Activity {
         danielPassword.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         root.addView(danielPassword);
 
-        addSection(BuildConfig.DEBUG ? "Kara local user optional" : "Kara");
+        addSection(BuildConfig.DEBUG ? "Second owner (optional locally)" : "Second owner");
         EditText karaName = new EditText(this);
-        karaName.setHint("Display name");
         karaName.setSingleLine(true);
-        karaName.setText("Kara");
+        karaName.setHint("Second owner’s name");
         root.addView(karaName);
         EditText karaUsername = new EditText(this);
         karaUsername.setHint("Username");
@@ -714,7 +730,7 @@ public final class MainActivity extends Activity {
                     ));
                     if (!spouseUsername.isEmpty() || !spousePassword.isEmpty()) {
                         if (spouseUsername.isEmpty() || spousePassword.isEmpty()) {
-                            throw new IllegalArgumentException("Kara username and password must both be filled or both left blank.");
+                            throw new IllegalArgumentException("Second owner’s username and password must both be filled or both left blank.");
                         }
                         users.put(setupUserJson(
                                 spouseName,
@@ -794,7 +810,135 @@ public final class MainActivity extends Activity {
                 }
             });
         });
+        addSecondaryButton("Use an invitation", this::showInvitationOptions);
+        addSecondaryButton("Recover password", () -> showPasswordRecovery(null));
         addSecondaryButton("First-time setup", () -> showConnectionSetup(null));
+    }
+
+    private EditText privateInput(String hint, boolean secret) {
+        EditText input = new EditText(this);
+        input.setHint(hint);
+        input.setSingleLine(true);
+        if (secret) {
+            input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            input.setSaveEnabled(false);
+        }
+        root.addView(input);
+        return input;
+    }
+
+    private void showInvitationOptions() {
+        beginScreen("Accept an invitation");
+        addButton("Create your own private household", () -> showInvitationCode("create", null));
+        addButton("Join a household and share its finances", () -> showInvitationCode("join", null));
+        addSecondaryButton("Back to login", () -> showLogin(null));
+    }
+
+    private void showInvitationCode(String purpose, String message) {
+        beginScreen("Household invitation");
+        if (message != null) addWarning(message);
+        EditText codeInput = privateInput("Invitation code", true);
+        addButton("Check invitation", () -> {
+            String code = codeInput.getText().toString().trim();
+            if (code.isEmpty()) {
+                toast("Enter your invitation code.");
+                return;
+            }
+            showLoading("Checking invitation...");
+            executeForSession(() -> {
+                try {
+                    JSONObject preview = currentApi().previewInvitation(code);
+                    if (!purpose.equals(preview.optString("purpose"))) {
+                        postIfActive(() -> showInvitationCode(purpose, "This invitation is for a different household action."));
+                        return;
+                    }
+                    postIfActive(() -> showInvitationDetails(code, purpose, preview, null));
+                } catch (Exception exception) {
+                    postIfActive(() -> showInvitationCode(purpose, userFacingError(exception)));
+                }
+            });
+        });
+        addSecondaryButton("Back to invitation options", this::showInvitationOptions);
+    }
+
+    private void showInvitationDetails(String code, String purpose, JSONObject preview, String message) {
+        boolean create = "create".equals(purpose);
+        beginScreen(create ? "Create your private household" : "Join " + preview.optString("household_name"));
+        if (message != null) addWarning(message);
+        addBody(preview.optString("privacy"));
+        EditText household = create ? privateInput("Household name", false) : null;
+        EditText timezone = create ? privateInput("Household time zone", false) : null;
+        if (timezone != null) timezone.setText(ZoneId.systemDefault().getId());
+        EditText payday = create ? privateInput("Next payday YYYY-MM-DD (optional)", false) : null;
+        EditText name = privateInput("Your display name", false);
+        EditText username = privateInput("Your username", false);
+        EditText email = privateInput("Email (optional)", false);
+        EditText password = privateInput("Password (at least 12 characters)", true);
+        CheckBox accept = new CheckBox(this);
+        accept.setText(create ? "I understand who can access my household data"
+                : "I agree to share finances with this household");
+        root.addView(accept);
+        addButton(create ? "Create household" : "Join and share finances", () -> {
+            if (!accept.isChecked()) {
+                toast("Confirm the household sharing terms.");
+                return;
+            }
+            try {
+                JSONObject payload = new JSONObject().put("code", code).put("purpose", purpose)
+                        .put("name", name.getText().toString()).put("username", username.getText().toString())
+                        .put("email", email.getText().toString()).put("password", password.getText().toString())
+                        .put("confirm_sharing", true);
+                if (create) {
+                    payload.put("household_name", household.getText().toString())
+                            .put("timezone", timezone.getText().toString().trim())
+                            .put("next_payday", payday.getText().toString().trim());
+                }
+                showLoading("Completing your invitation...");
+                executeForSession(() -> {
+                    try {
+                        JSONObject result = currentApi().redeemInvitation(payload);
+                        postIfActive(() -> {
+                            if (saveAuthSession(result.optString("token"), result.optJSONObject("user"),
+                                    result.optJSONObject("household"), result.optLong("expires_at"))) {
+                                refreshData(this::showDashboard);
+                            }
+                        });
+                    } catch (Exception exception) {
+                        postIfActive(() -> showInvitationDetails(code, purpose, preview, userFacingError(exception)
+                                + " If you already finished enrollment, log in with the username and password you chose."));
+                    }
+                });
+            } catch (org.json.JSONException exception) {
+                toast("Could not prepare the invitation. Reopen it and try again.");
+            }
+        });
+        addSecondaryButton("Back to login", () -> showLogin(null));
+    }
+
+    private void showPasswordRecovery(String message) {
+        beginScreen("Recover password");
+        if (message != null) addWarning(message);
+        addBody("Contact your private Ledger operator to verify your identity and request a recovery code.");
+        EditText code = privateInput("Recovery code", true);
+        EditText password = privateInput("New password", true);
+        addButton("Set new password", () -> {
+            String value = code.getText().toString().trim();
+            String replacement = password.getText().toString();
+            if (value.isEmpty() || replacement.length() < 12) {
+                toast("Enter the recovery code and a password of at least 12 characters.");
+                return;
+            }
+            showLoading("Saving your new password...");
+            executeForSession(() -> {
+                try {
+                    currentApi().recoverPassword(value, replacement);
+                    postIfActive(() -> showLogin("Password replaced and earlier sessions signed out."));
+                } catch (Exception exception) {
+                    postIfActive(() -> showPasswordRecovery(userFacingError(exception)));
+                }
+            });
+        });
+        addSecondaryButton("Back to login", () -> showLogin(null));
     }
 
     private void showDashboard() {
@@ -1405,7 +1549,7 @@ public final class MainActivity extends Activity {
         }
         Spinner destination = transfer ? fundChoices("Move to", names, 0) : null;
         EditText amount = moneyInput("Amount", 0);
-        EditText date = fundTextInput("Date YYYY-MM-DD", LocalDate.now().toString(), false);
+        EditText date = fundTextInput("Date YYYY-MM-DD", householdDate().toString(), false);
         EditText note = fundTextInput("Note (optional)", "", true);
         addButton(transfer ? "Confirm move" : "release".equals(kind) ? "Confirm release" : "Confirm set aside", () -> {
             if (fundActionRunning || hasPendingFundAction()) { toast("Resolve the pending fund request first."); return; }
@@ -3192,17 +3336,61 @@ public final class MainActivity extends Activity {
                     }
             );
         });
+        if (user != null) {
+            addSecondaryButton("Change username or email", () -> showChangeIdentifiers(user));
+            if ("owner".equals(user.optString("role"))) addButton("Manage household access", this::showHouseholdManagement);
+        }
+        addDangerButton("Sign out all devices", () -> confirmAction("Sign out all devices?",
+                "This also signs out this phone and cancels outstanding codes that you issued.", () ->
+                        runMutation("Signing out devices...", () -> currentApi().revokeSessions(), this::showRevokedSession)));
         addDangerButton("Log out", this::logout);
         } else {
-            addBody("Password and server settings belong to your real account. Leave demo mode to manage them.");
+            addBody("Invitations, household membership, export, and login recovery are for your real household. Leave demo mode to manage them.");
         }
 
-        addSection(demoMode ? "Demo bank connection" : "USAA bank connection");
+        addSection(demoMode ? "Demo bank connection" : "Bank connection");
         if ((demoMode || BuildConfig.BANK_LINKING_ENABLED) && bankStatus.optBoolean("enabled")) {
-            addButton(demoMode ? "Reconnect demo bank" : bankStatus.optBoolean("connected") ? "Reconnect USAA" : "Connect USAA with Plaid", this::preparePlaidLink);
+            String bankName = bankStatus.isNull("institution_name") ? "Bank" : bankStatus.optString("institution_name", "Bank");
+            String state = bankStatus.optString("connection_state");
+            int connectionId = bankStatus.optInt("connection_id");
+            if (connectionId > 0) addFact("Institution", bankName);
+            if ("recovery_hold".equals(state)) addWarning("Private support must verify current bank consent before imports can resume.");
+            if (!bankStatus.isNull("import_from_date")) {
+                addBody("This connection imports transactions from " + bankStatus.optString("import_from_date")
+                        + ". Review the dates around the change and add any missing activity manually.");
+            }
+            JSONObject pending = savedBankAttempt();
+            if (pending != null && pending.has("link_session_id")) {
+                addSecondaryButton("Check previous bank authorization", () -> finishBankLink(pending));
+                addSecondaryButton("Cancel previous bank authorization", () -> cancelPendingBankLink(pending));
+            } else if (pending != null) {
+                addSecondaryButton("Cancel previous bank authorization", () -> cancelPendingBankLink(pending));
+            }
+            if (!bankStatus.isNull("pending_link_purpose") && (pending == null || !pending.has("link_session_id"))) {
+                addButton("Resume bank authorization", () -> preparePlaidLink(bankStatus.optString("pending_link_purpose")));
+            } else if (bankStatus.optBoolean("can_connect")) {
+                addButton("Connect bank", () -> confirmAction("Connect one bank",
+                        "One bank login can share eligible checking and savings accounts. All household members can see the selected accounts and transactions.",
+                        () -> preparePlaidLink("connect")));
+            } else if (bankStatus.optBoolean("can_manage") && bankStatus.optBoolean("connected")) {
+                addButton("Reconnect", () -> preparePlaidLink("repair"));
+            } else if ("needs_support".equals(state)) {
+                addWarning("The last bank authorization needs private support before a new connection can start.");
+            } else if ("pending".equals(state)) {
+                addBody("A household owner has a bank authorization in progress.");
+            } else if (!bankStatus.optBoolean("connected") && connectionId == 0) {
+                addBody("New bank connections are unavailable for this household. You can still plan your budget and add paydays.");
+            }
+            if (connectionId > 0 && bankStatus.optBoolean("can_manage")) {
+                addDangerButton("disconnecting".equals(state) ? "Retry disconnect" : "Disconnect",
+                        () -> confirmAction("Disconnect bank?",
+                                "Ledger will stop importing and exclude these balances. Transactions and budget history stay. Release funded reserves backed by this bank first.",
+                                () -> runMutation("Disconnecting bank...", () -> currentApi().disconnectBank(connectionId),
+                                        () -> refreshData(this::showSettings))));
+            }
             if (bankStatus.optBoolean("connected")) {
                 addButton("Request fresh bank data", this::requestFreshBankData);
-                addBody(demoMode ? "Request an update from the simulated bank and import available fictional transactions." : "Ask USAA through Plaid for a newer bank update, then import what becomes available. It may take a minute or longer.");
+                addBody(demoMode ? "Request an update from the simulated bank and import available fictional transactions." : "Ask your bank through Plaid for a newer bank update, then import what becomes available. It may take a minute or longer.");
                 JSONObject refresh = bankStatus.optJSONObject("refresh");
                 if (refresh != null) {
                     if (!refresh.isNull("requested_at")) addFact("Fresh data requested (UTC)", refresh.optString("requested_at"));
@@ -3216,12 +3404,12 @@ public final class MainActivity extends Activity {
             addFact("Transactions downloaded (UTC)", bankStatus.optString("transactions_checked_at", "Not downloaded"));
             addFact("Bank transaction update", bankStatus.optString("transactions_updated_at", "Unavailable"));
             addFact("History complete", bankStatus.optBoolean("history_complete") ? "Yes" : "Waiting for bank history");
-            addBody(demoMode ? "Reconnect repairs the simulated connection. Opening or returning to the app automatically imports available fictional bank activity when due." : "Reconnect renews or repairs USAA authorization. Opening or returning to the app checks balances and imports available transactions if the last sync was three hours ago or on a previous day. Refresh household data reads saved app data.");
+            addBody(demoMode ? "Reconnect repairs the simulated connection. Opening or returning to the app automatically imports available fictional bank activity when due." : "Reconnect renews or repairs bank authorization. Opening or returning to the app checks balances and imports available transactions if the last sync was three hours ago or on a previous day. Refresh household data reads saved app data.");
             JSONArray issues = bankStatus.optJSONArray("issues");
             if (issues != null) for (int i=0; i<issues.length(); i++) addWarning(issues.optString(i));
-            addBody(demoMode ? "Review the fictional balances and transactions, transfers, refunds and bills before confirming this demo month." : "Before confirming, compare each included account's available and current balances and recent posted/pending transactions with USAA. Review transfers, refunds, duplicate manual entries, and bills already paid. Bank data does not automatically mark bills paid or record income in your plan.");
+            addBody(demoMode ? "Review the fictional balances and transactions, transfers, refunds and bills before confirming this demo month." : "Before confirming, compare each included account's available and current balances and recent posted/pending transactions with your bank. Review transfers, refunds, duplicate manual entries, and bills already paid. Bank data does not automatically mark bills paid or record income in your plan.");
             if (bankStatus.optBoolean("can_reconcile")) {
-                addButton(demoMode ? "I reviewed and confirmed this demo month" : "I compared USAA and confirmed this month's data", () -> runMutation(
+                addButton(demoMode ? "I reviewed and confirmed this demo month" : "I compared my bank and confirmed this month's data", () -> runMutation(
                         "Saving bank reconciliation...",
                         () -> currentApi().reconcileBank(budgetMonthId, bankStatus.optString("revision")),
                         () -> refreshData(this::showSettings)));
@@ -3236,6 +3424,12 @@ public final class MainActivity extends Activity {
             addBody("No checking or savings accounts connected yet.");
         } else {
             for (CashAccount account : accounts) {
+                boolean historical = account.plaidItemId > 0 && bankStatus.has("connection_state")
+                        && (account.plaidItemId != bankStatus.optInt("connection_id") || !bankStatus.optBoolean("connected"));
+                if (historical) {
+                    addBody(account.name + " · " + account.accountType + " · past connection");
+                    continue;
+                }
                 addBody(account.name
                         + " | " + account.accountType
                         + " | " + MoneyFormatter.dollars(account.balanceCents)
@@ -3256,60 +3450,253 @@ public final class MainActivity extends Activity {
         addNav();
     }
 
-    private void preparePlaidLink() {
-        if (demoMode) {
-            runMutation("Reconnecting demo bank...", () -> {
-                currentApi().createPlaidLinkToken();
-                currentApi().exchangePlaidPublicToken(requestMonthId(), "demo-bank-confirmed");
-            }, () -> refreshData(this::showSettings));
-            return;
-        }
-        repairingBank = bankStatus.optBoolean("connected");
-        showLoading("Preparing USAA connection...");
+    private void confirmAction(String title, String message, Runnable action) {
+        long generation = sessionGeneration.current();
+        new AlertDialog.Builder(this).setTitle(title).setMessage(message)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Continue", (dialog, which) -> {
+                    if (sessionGeneration.accepts(generation)) action.run();
+                }).show();
+    }
+
+    private void showRevokedSession() {
+        clearSession();
+        showLogin("This session ended. Log in to continue.");
+    }
+
+    private void showChangeIdentifiers(JSONObject user) {
+        beginScreen("Change sign-in details");
+        EditText username = privateInput("Username", false);
+        username.setText(user.optString("username"));
+        EditText email = privateInput("Email (optional)", false);
+        email.setText(user.isNull("email") ? "" : user.optString("email"));
+        EditText password = privateInput("Current password", true);
+        addButton("Save sign-in details", () -> {
+            String newUsername = username.getText().toString().trim();
+            String newEmail = email.getText().toString().trim();
+            String currentPassword = password.getText().toString();
+            runMutation("Saving sign-in details...",
+                    () -> currentApi().updateIdentifiers(newUsername, newEmail, currentPassword), this::showSettings);
+        });
+        addSecondaryButton("Back to settings", this::showSettings);
+    }
+
+    private void showHouseholdManagement() {
+        showLoading("Loading household access...");
         executeForSession(() -> {
             try {
-                String linkToken = currentApi().createPlaidLinkToken();
-                if (linkToken == null || linkToken.trim().isEmpty()) {
-                    throw new IllegalStateException("Backend did not return a Plaid link token.");
-                }
-                postIfActive(() -> openPlaidLink(linkToken));
+                JSONObject management = currentApi().getHouseholdManagement();
+                postIfActive(() -> renderHouseholdManagement(management));
             } catch (Exception exception) {
-                postIfActive(() -> showError("Could not start Plaid Link", exception));
+                postIfActive(() -> showError("Could not load household access", exception));
             }
         });
     }
 
-    private void openPlaidLink(String linkToken) {
-        if (demoMode) return;
-        plaidGeneration = sessionGeneration.current();
+    private void renderHouseholdManagement(JSONObject management) {
+        beginScreen("Household access");
+        addFact("Household", householdName);
+        addFact("Private support reference", Integer.toString(householdId));
+        JSONArray members = management.optJSONArray("members");
+        if (members != null) for (int i = 0; i < members.length(); i++) {
+            JSONObject member = members.optJSONObject(i);
+            if (member == null) continue;
+            int id = member.optInt("id");
+            String name = member.optString("name");
+            addFact(name, "owner".equals(member.optString("role")) ? "Owner" : "Member");
+            if (id != currentUserId) {
+                addSecondaryButton("Transfer ownership to " + name, () -> confirmAction("Transfer ownership?",
+                        name + " will become an owner. You will stay in this household as a member and sign in again.",
+                        () -> runMutation("Transferring ownership...", () -> currentApi().changeHouseholdMembership(id, true),
+                                this::showRevokedSession)));
+                addDangerButton("Remove " + name, () -> confirmAction("Remove household access?",
+                        name + " will be signed out and lose access to these finances.",
+                        () -> runMutation("Removing access...", () -> currentApi().changeHouseholdMembership(id, false),
+                                this::showHouseholdManagement)));
+            }
+        }
+        if (management.optBoolean("enrollment_enabled")) {
+            addButton("Invite someone to share this household", () -> confirmAction("Share household finances?",
+                    "An invitee who accepts can see this household’s budgets, balances and transactions.",
+                    this::issueHouseholdInvitation));
+        } else {
+            addBody("New invitations are paused.");
+        }
+        JSONArray invitations = management.optJSONArray("invitations");
+        if (invitations != null) for (int i = 0; i < invitations.length(); i++) {
+            JSONObject invitation = invitations.optJSONObject(i);
+            if (invitation == null) continue;
+            String id = invitation.optString("id");
+            long expiry = invitation.optLong("expires_at");
+            addFact("Invitation " + id.substring(0, Math.min(id.length(), 8)),
+                    "Expires " + java.time.Instant.ofEpochSecond(expiry).atZone(ZoneId.systemDefault())
+                            .format(DateTimeFormatter.ofPattern("MMM d, h:mm a")));
+            addSecondaryButton("Cancel this invitation", () -> confirmAction("Cancel invitation?",
+                    "The invitation code will stop working.", () -> runMutation("Cancelling invitation...",
+                            () -> currentApi().revokeHouseholdInvitation(id), this::showHouseholdManagement)));
+        }
+        addSecondaryButton("Export household records", () -> {
+            exportRequestCode = nextPrivateRequestCode();
+            exportGeneration = sessionGeneration.current();
+            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("application/json").putExtra(Intent.EXTRA_TITLE, "Ledger-household.json"), exportRequestCode);
+        });
+        addDangerButton("Close household", this::showCloseHousehold);
+        addSecondaryButton("Back to settings", this::showSettings);
+    }
+
+    private void issueHouseholdInvitation() {
+        showLoading("Creating invitation...");
+        executeForSession(() -> {
+            try {
+                JSONObject invitation = currentApi().issueHouseholdInvitation();
+                postIfActive(() -> {
+                    beginScreen("Share your household");
+                    addBody("Give this single-use code privately to the person you invited. It expires in 48 hours.");
+                    TextView code = addBody(invitation.optString("code"));
+                    code.setTextIsSelectable(true);
+                    addSecondaryButton("Done", this::showHouseholdManagement);
+                });
+            } catch (Exception exception) {
+                postIfActive(() -> showError("Could not issue the invitation", exception));
+            }
+        });
+    }
+
+    private void saveHouseholdExport(android.net.Uri destination) {
+        if (demoMode || authToken.isEmpty()) return;
+        showLoading("Exporting this household...");
+        executeForSession(() -> {
+            try {
+                long generation = requestScope.get().generation;
+                try (OutputStream output = getContentResolver().openOutputStream(destination, "wt")) {
+                    if (output == null) throw new java.io.IOException("File could not be opened.");
+                    currentApi().exportHousehold(output, () -> !destroyed && sessionGeneration.accepts(generation));
+                }
+                postIfActive(() -> {
+                    toast("Household records exported.");
+                    showHouseholdManagement();
+                });
+            } catch (Exception exception) {
+                postIfActive(() -> showError("Could not export the household", exception));
+            }
+        });
+    }
+
+    private void showCloseHousehold() {
+        beginScreen("Close household");
+        addBody("Export any records you want first and disconnect the bank. Closing revokes all access. Records remain on the server until the operator completes deletion under the household’s retention policy.");
+        EditText password = privateInput("Current password", true);
+        addDangerButton("Close this household", () -> {
+            String value = password.getText().toString();
+            confirmAction("Close this household?", "Everyone in this household will lose access.",
+                    () -> runMutation("Closing household...", () -> currentApi().closeHousehold(value), this::showRevokedSession));
+        });
+        addSecondaryButton("Back to household access", this::showHouseholdManagement);
+    }
+
+    private int nextPrivateRequestCode() {
+        SharedPreferences device = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int code = device.getInt("private_activity_request", 9999) + 1;
+        if (code > 65000) code = 10000;
+        if (!device.edit().putInt("private_activity_request", code).commit()) {
+            throw new IllegalStateException("Could not securely record the request.");
+        }
+        return code;
+    }
+
+    private JSONObject savedBankAttempt() {
+        String stored = secureSession().loadBankAttempt(baseUrl, authToken);
+        if (stored.isEmpty()) return null;
         try {
-            plaidHandler = Plaid.create(
-                    getApplication(),
-                    new LinkTokenConfiguration.Builder()
-                            .token(linkToken)
-                            .build()
-            );
-            plaidHandler.open(this);
-        } catch (Exception exception) {
-            showError("Could not open Plaid Link", exception);
+            return new JSONObject(stored);
+        } catch (org.json.JSONException exception) {
+            secureSession().clearBankAttempt();
+            return null;
         }
     }
 
-    private void exchangePlaidPublicToken(String publicToken) {
-        showLoading("Connecting Plaid account...");
+    private void preparePlaidLink(String purpose) {
+        showLoading("Preparing bank authorization...");
         executeForSession(() -> {
             try {
-                currentApi().exchangePlaidPublicToken(budgetMonthId, publicToken);
-                postIfActive(() -> refreshData(this::showSettings));
+                JSONObject attempt = currentApi().startBankLink(purpose);
+                postIfActive(() -> openBankAttempt(attempt));
             } catch (Exception exception) {
-                postIfActive(() -> showError("Plaid public token exchange failed", exception));
+                postIfActive(() -> showError("Could not start bank authorization", exception));
+            }
+        });
+    }
+
+    private void openBankAttempt(JSONObject response) {
+        try {
+            int requestCode = nextPrivateRequestCode();
+            JSONObject pending = new JSONObject().put("attempt_id", response.getString("attempt_id"))
+                    .put("request_code", requestCode);
+            if (!secureSession().saveBankAttempt(pending.toString(), baseUrl, authToken)) {
+                throw new IllegalStateException("Could not securely record the bank authorization.");
+            }
+            if (demoMode) {
+                beginScreen("Authorize simulated bank");
+                addBody("This uses fictional accounts.");
+                addButton("Continue", () -> rememberBankResult(pending, "demo-bank-confirmed", "demo-link"));
+                addSecondaryButton("Cancel", () -> cancelPendingBankLink(pending));
+                return;
+            }
+            Intent link = plaidLink.createIntent(this, new LinkTokenConfiguration.Builder()
+                    .token(response.getString("link_token")).build());
+            startActivityForResult(link, requestCode);
+        } catch (Exception exception) {
+            showError("Could not open bank authorization", exception);
+        }
+    }
+
+    private void rememberBankResult(JSONObject attempt, String publicToken, String linkSessionId) {
+        try {
+            attempt.put("public_token", publicToken).put("link_session_id", linkSessionId);
+            if (!secureSession().saveBankAttempt(attempt.toString(), baseUrl, authToken)) {
+                throw new IllegalStateException("Could not securely save the bank result.");
+            }
+            finishBankLink(attempt);
+        } catch (Exception exception) {
+            showError("Could not save bank authorization", exception);
+        }
+    }
+
+    private void finishBankLink(JSONObject attempt) {
+        showLoading("Verifying bank authorization...");
+        executeForSession(() -> {
+            try {
+                currentApi().completeBankLink(attempt.getString("attempt_id"),
+                        attempt.optString("public_token"), attempt.optString("link_session_id"));
+                postIfActive(() -> {
+                    secureSession().clearBankAttempt();
+                    refreshData(this::showSettings);
+                });
+            } catch (Exception exception) {
+                postIfActive(() -> showError("Could not verify bank authorization", exception));
+            }
+        });
+    }
+
+    private void cancelPendingBankLink(JSONObject attempt) {
+        showLoading("Cancelling bank authorization...");
+        executeForSession(() -> {
+            try {
+                currentApi().cancelBankLink(attempt.getString("attempt_id"));
+                postIfActive(() -> {
+                    secureSession().clearBankAttempt();
+                    showSettings();
+                });
+            } catch (Exception exception) {
+                postIfActive(() -> showError("Could not cancel bank authorization", exception));
             }
         });
     }
 
     private void maybeSyncOnOpen() {
         if (!foreground || !automaticSyncPending || automaticSyncRunning || bankActionRunning
-                || repairingBank || fundActionRunning || summary == null || authToken == null || authToken.isEmpty()) return;
+                || fundActionRunning || summary == null || authToken == null || authToken.isEmpty()) return;
         automaticSyncPending = false;
         if (!(demoMode || BuildConfig.BANK_LINKING_ENABLED) || !bankStatus.optBoolean("enabled")
                 || !bankStatus.optBoolean("connected")) return;
@@ -3339,7 +3726,7 @@ public final class MainActivity extends Activity {
             } catch (Exception exception) {
                 postIfActive(() -> {
                     finishAutomaticSync("Bank sync could not finish. Your saved data is still available. "
-                            + "Retry, or check Accounts / Settings if USAA needs reconnecting.");
+                            + "Retry, or check Accounts / Settings if your bank needs reconnecting.");
                     handleExpiredSession(exception);
                 });
             }
@@ -3376,11 +3763,11 @@ public final class MainActivity extends Activity {
     private void requestFreshBankData() {
         if (bankActionRunning) return;
         bankActionRunning = true;
-        showLoading(demoMode ? "Requesting a simulated bank update..." : "Asking USAA for a newer bank update. This may take a minute...");
+        showLoading(demoMode ? "Requesting a simulated bank update..." : "Asking your bank for a newer bank update. This may take a minute...");
         executeForSession(() -> {
             try {
                 BankRefreshStatus result = currentApi().requestFreshBankData(requestMonthId(), status -> postIfActive(() ->
-                        showLoading(demoMode ? "Importing fictional bank changes..." : "Importing available changes and checking again shortly. USAA transactions can take time to reach Plaid...")));
+                        showLoading(demoMode ? "Importing fictional bank changes..." : "Importing available changes and checking again shortly. bank transactions can take time to reach Plaid...")));
                 postIfActive(() -> {
                     bankActionRunning = false;
                     refreshData(() -> showFreshBankResult(result));
@@ -3391,7 +3778,7 @@ public final class MainActivity extends Activity {
                     if (handleExpiredSession(exception)) return;
                     beginScreen("Fresh Bank Data");
                     addStatusCard("The fresh-data check could not finish", userFacingError(exception), COLOR_WARNING_BG, COLOR_WARNING_TEXT);
-                    addBody(demoMode ? "A request may already have reached the simulated bank. Retry to check available data." : "A request may already have reached USAA. Retry to check available data without sending another fresh request.");
+                    addBody(demoMode ? "A request may already have reached the simulated bank. Retry to check available data." : "A request may already have reached your bank. Retry to check available data without sending another fresh request.");
                     addButton("Retry", this::syncPlaidItems);
                     addSecondaryButton("Accounts / Settings", this::showSettings);
                 });
@@ -3402,11 +3789,11 @@ public final class MainActivity extends Activity {
     private void showFreshBankResult(BankRefreshStatus result) {
         beginScreen("Fresh Bank Data");
         String title = result.isChecked() ? "Available data imported"
-                : result.isFailed() ? "Fresh request needs attention" : demoMode ? "Demo bank update pending" : "USAA may still be updating";
+                : result.isFailed() ? "Fresh request needs attention" : demoMode ? "Demo bank update pending" : "Bank update pending";
         String detail = result.isChecked()
-                ? "Imported the latest transactions Plaid has made available. New USAA transactions can still take time to appear."
+                ? "Imported the latest transactions Plaid has made available. New bank transactions can still take time to appear."
                 : result.isFailed() ? result.message
-                : "Available data has been imported. Fresh USAA transactions may still be on their way. Available data will sync automatically when you reopen the app and a sync is due.";
+                : "Available data has been imported. Fresh bank transactions may still be on their way. Available data will sync automatically when you reopen the app and a sync is due.";
         if (demoMode && !result.isFailed()) detail = result.isChecked() ? "Imported available fictional bank activity." : "The simulated bank update is pending. Available data will sync automatically when you reopen the app and a sync is due.";
         addStatusCard(title, detail, result.isFailed() ? COLOR_WARNING_BG : COLOR_SURFACE_ALT,
                 result.isFailed() ? COLOR_WARNING_TEXT : COLOR_PRIMARY_DARK);

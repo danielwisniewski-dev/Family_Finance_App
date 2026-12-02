@@ -58,6 +58,14 @@ def run_smoke() -> dict:
                 categories = {c["name"]: c["id"] for g in detail["groups"] for c in g["categories"]}
                 assert detail["forecast_available"]
                 assert detail["cash_after_bills_cents"] == 142_000
+                bank = demo_request("GET", f"/budget-months/{month}/bank-status")
+                repair = demo_request("POST", "/plaid/link-attempt/start", {"purpose": "repair"})
+                recovered = demo_request("POST", "/plaid/link-attempt/complete", {
+                    "attempt_id": repair["attempt_id"], "public_token": "demo-bank-confirmed", "link_session_id": "demo-link"})
+                assert recovered["synced"] and recovered["connection_id"] == bank["connection_id"]
+                demo_request("POST", "/plaid/disconnect", {"connection_id": bank["connection_id"], "confirm": True},
+                             expected=400)
+                demo_request("GET", "/household/management", expected=403)
                 today = household_today()
                 plan = {"name": "Demo temporary payday", "frequency": "weekly",
                         "starts_on": (today + timedelta(days=2)).isoformat()}
@@ -230,6 +238,7 @@ def run_smoke() -> dict:
                 request("POST", "/demo/exit", bearer=fresh["token"])
                 request("GET", "/budget-months", bearer=token)
                 return {"ok": True, "funded_funds": len(original), "reviewed_new_transactions": len(queue),
+                        "synthetic_bank_repair_and_reserve_protection": True,
                         "real_database_unchanged": True, "outbound_calls": 0,
                         "fresh_reentry": True, "dashboard_forecast_and_retired_check": True,
                         "fund_contribute_release_move": True, "transaction_month_move_and_income": True, "budget_edit_copy_manual_spending": True,

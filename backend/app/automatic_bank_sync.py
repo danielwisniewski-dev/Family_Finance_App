@@ -14,13 +14,13 @@ def timestamp(value):
         return None
 
 
-def sync_due(row, now):
+def sync_due(row, now, timezone_name=None):
     if row["balance_error"] or row["transaction_error"] or not row["history_complete"]:
         return True
     for field in ("balance_checked_at", "transactions_checked_at"):
         checked = timestamp(row[field])
         if (checked is None or checked > now or (now - checked).total_seconds() >= SYNC_INTERVAL_SECONDS
-                or household_date_at(checked) != household_date_at(now)):
+                or household_date_at(checked, timezone_name) != household_date_at(now, timezone_name)):
             return True
     return False
 
@@ -44,11 +44,14 @@ def sync_if_due(repository, service, month_id, *, force=False, now=None):
         return {"success": True, "synced": False, "bank_status": bank_status(repository, month_id)}
     # Live and demo services share this reentrant lock with their normal sync paths.
     # Recheck saved timestamps AFTER acquiring it: two spouses opening together sync once.
-    with service.lock:
+    with service.lock_for_household(household):
         now = now or datetime.now(timezone.utc)
         with repository.connect() as connection:
-            rows = connection.execute("SELECT s.* FROM bank_sync_state s JOIN plaid_items i ON i.id=s.plaid_item_id WHERE i.household_id=?", (household,)).fetchall()
-        due = [row for row in rows if force or sync_due(row, now)]
+            rows = connection.execute("""SELECT s.* FROM bank_sync_state s JOIN plaid_items i ON i.id=s.plaid_item_id
+                WHERE i.household_id=? AND i.status<>'disconnected' AND i.disconnect_started_at IS NULL
+                AND i.recovery_hold=0""", (household,)).fetchall()
+        timezone_name = repository.timezone_for_household(household)
+        due = [row for row in rows if force or sync_due(row, now, timezone_name)]
         synced = False
         for row in due:
             attempted = timestamp(row["auto_sync_attempted_at"])

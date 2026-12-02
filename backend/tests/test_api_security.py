@@ -293,23 +293,28 @@ class ApiSecurityTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM households").fetchone()[0], 1)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM users").fetchone()[0], 1)
 
-    def test_ambiguous_username_and_email_do_not_authenticate_either_identity(self):
+    def test_username_and_email_collision_cannot_create_an_ambiguous_identity(self):
+        import sqlite3
+
         self.repo.create_local_user(household_id=self.household, name="First", username="shared@example.test",
                                     email=None, password="first-password")
         other_household = self.repo.create_household("Other Household")
-        self.repo.create_local_user(household_id=other_household, name="Second", username="second",
-                                    email="shared@example.test", password="second-password")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.repo.create_local_user(household_id=other_household, name="Second", username="second",
+                                        email="shared@example.test", password="second-password")
         with self.repo.connect() as connection:
             before = connection.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0]
-        for password in ("first-password", "second-password"):
-            with self.subTest(password=password):
-                status, body, _ = self.request("POST", "/auth/login", {
-                    "username": "shared@example.test", "password": password,
-                })
-                self.assertEqual(status, 401)
-                self.assertEqual(body["error"], "Invalid credentials")
+        status, body, _ = self.request("POST", "/auth/login", {
+            "username": "shared@example.test", "password": "second-password",
+        })
+        self.assertEqual(status, 401)
+        self.assertEqual(body["error"], "Invalid credentials")
         with self.repo.connect() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0], before)
+        status, _, _ = self.request("POST", "/auth/login", {
+            "username": "shared@example.test", "password": "first-password",
+        })
+        self.assertEqual(status, 200)
 
     def test_setup_rejects_ambiguous_identifiers_atomically_but_allows_own_email_as_username(self):
         empty_server = self.start_server("empty")

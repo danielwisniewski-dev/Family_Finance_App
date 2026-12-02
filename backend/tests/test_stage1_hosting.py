@@ -15,6 +15,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
 
+from backend.tests.legacy_fixture import legacy_household, legacy_session
 from backend.app import migrations
 from backend.app.auth import hash_session_token
 from backend.app.backup import BackupScheduler, create_backup, restore_backup
@@ -152,8 +153,10 @@ class Stage1HostingTests(unittest.TestCase):
         with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:3]):
             self.repo.initialize()
         self.app = Application(self.repo)
-        auth = self.initialize()
-        month = self.repo.create_budget_month(household_id=auth["household"]["id"], month="2026-09", included_account_balance_cents=123456)
+        household = legacy_household(self.repo, "Legacy household", [
+            {"name": "Legacy owner", "username": "legacy-owner", "password": "fictional-legacy-password"}])
+        token = legacy_session(self.repo, "legacy-owner")
+        month = self.repo.create_budget_month(household_id=household, month="2026-09", included_account_balance_cents=123456)
         with self.repo.connect() as connection:
             connection.execute("DROP TABLE schema_migrations")
             connection.execute("PRAGMA user_version = 0")
@@ -161,7 +164,7 @@ class Stage1HostingTests(unittest.TestCase):
         self.repo.initialize()
         self.repo.initialize()
         self.assertEqual(self.repo.get_summary(month, date(2026, 9, 11)).included_account_balance_cents, 123456)
-        self.assertIsNone(self.repo.auth_context_for_token(auth["token"]))
+        self.assertIsNone(self.repo.auth_context_for_token(token))
         with self.repo.connect() as connection:
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], migrations.LATEST_VERSION)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0], migrations.LATEST_VERSION)
@@ -186,7 +189,7 @@ class Stage1HostingTests(unittest.TestCase):
         legacy = BudgetRepository(source)
         with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:3]):
             legacy.initialize()
-        legacy.create_household("Synthetic old household")
+        legacy_household(legacy, "Synthetic old household")
         legacy.store_plaid_access_token("synthetic-old-ref", "synthetic-old-private-token")
         with legacy.connect() as connection:
             connection.execute("DROP TABLE schema_migrations")

@@ -88,8 +88,10 @@ def cash_context(connection, household_id, budget_month_id, today, *, balance_ad
     for row in rows:
         row["balance_cents"] += (balance_adjustments or {}).get(row["id"], 0)
     month_accounts = {r["id"] for r in connection.execute("""SELECT a.id FROM cash_accounts a
-        JOIN budget_months b ON b.id=a.budget_month_id WHERE b.household_id=?
-        AND (a.plaid_item_id IS NOT NULL OR a.budget_month_id=?)""", (household_id, budget_month_id))}
+        JOIN budget_months b ON b.id=a.budget_month_id LEFT JOIN plaid_items i ON i.id=a.plaid_item_id
+        WHERE b.household_id=? AND ((i.id IS NULL AND a.budget_month_id=?) OR
+            (i.status<>'disconnected' AND i.disconnect_started_at IS NULL AND i.recovery_hold=0))""",
+        (household_id, budget_month_id))}
     balances = {r["id"]: max(0, r["balance_cents"]) for r in rows}
     included = {r["id"] for r in rows if r["included_in_cash_reality"] and r["backing_account_id"] in month_accounts}
     reserved = sum(balances[f] for f in included)
@@ -156,10 +158,10 @@ class FundRepositoryMixin:
         return row
 
     def get_funds(self, budget_month_id, today=None):
-        today = today or household_today()
         with self.connect() as connection:
             connection.execute("BEGIN")
             month = self._require_budget_month(connection, budget_month_id)
+            today = today or household_today(self.timezone_for_household(month["household_id"]))
             context = cash_context(connection, month["household_id"], budget_month_id, today)
         funds = [_public_fund(f) for f in context["rows"]]
         return {"budget_month_id": budget_month_id, "month": month["month"], "funds": funds,
@@ -309,9 +311,9 @@ class FundRepositoryMixin:
 
     def _validate_fund_change(self, connection, budget_month_id, occurred_on, amount_cents, actor_user_id):
         _cents(amount_cents, "amount_cents", positive=True)
-        if type(occurred_on) is not date or occurred_on > household_today():
-            raise ValueError("Provision changes need a valid date that is not in the future")
         month = self._require_budget_month(connection, budget_month_id)
+        if type(occurred_on) is not date or occurred_on > household_today(self.timezone_for_household(month["household_id"])):
+            raise ValueError("Provision changes need a valid date that is not in the future")
         if occurred_on.strftime("%Y-%m") != month["month"]:
             raise ValueError("Provision change date must be in the selected budget month")
         if actor_user_id is not None:
@@ -327,14 +329,16 @@ class FundRepositoryMixin:
             connection.execute("BEGIN IMMEDIATE")
             month = self._validate_fund_change(connection, budget_month_id, occurred_on, amount_cents, actor_user_id)
             household = month["household_id"]
+            timezone_name = self.timezone_for_household(household)
+            today = household_today(timezone_name)
             self._require_fund(connection, fund_id, household)
             operation, replay = self._fund_operation(connection, household, idempotency_key,
                 {"fund_id": fund_id, "budget_month_id": budget_month_id, "kind": kind, "amount_cents": amount_cents,
                  "occurred_on": occurred_on.isoformat(), "note": note, "actor_user_id": actor_user_id})
             if not replay:
-                if self.settings.plaid_enabled and month["month"] != household_today().strftime("%Y-%m"):
+                if self.settings.plaid_enabled and month["month"] != household_today(self.timezone_for_household(household)).strftime("%Y-%m"):
                     raise ValueError("Use the current budget month when changing live bank reserves")
-                context = cash_context(connection, household, budget_month_id, household_today())
+                context = cash_context(connection, household, budget_month_id, today)
                 fund = next(f for f in context["rows"] if f["id"] == fund_id)
                 if kind == "contribution":
                     if self.settings.plaid_enabled and fund["plaid_item_id"] is None:
@@ -347,11 +351,11 @@ class FundRepositoryMixin:
                         raise ValueError("Cannot set aside money in an archived budget group")
                     from .bank_data import require_funding_bank_ready, synced_today, BankSyncRequiredError
                     require_funding_bank_ready(self, budget_month_id)
-                    if fund["plaid_item_id"] and self.settings.plaid_enabled and (fund["available_balance_cents"] is None or not synced_today(fund["last_balance_synced_at"])):
+                    if fund["plaid_item_id"] and self.settings.plaid_enabled and (fund["available_balance_cents"] is None or not synced_today(fund["last_balance_synced_at"], timezone_name=timezone_name)):
                         raise BankSyncRequiredError("Sync the provision backing account today before setting aside money")
                     if not context["next_payday"]:
                         raise ValueError("Add an upcoming payday before setting aside money")
-                    prospective = cash_context(connection, household, budget_month_id, household_today(), balance_adjustments={fund_id: amount_cents})
+                    prospective = cash_context(connection, household, budget_month_id, today, balance_adjustments={fund_id: amount_cents})
                     if prospective["reserved_by_account"].get(fund["backing_account_id"], 0) > max(0, fund["backing_balance_cents"]):
                         raise ValueError("Not enough unreserved cash after upcoming bills to set aside this amount")
                     if fund["included_in_cash_reality"]:
@@ -386,7 +390,7 @@ class FundRepositoryMixin:
                 {"source_fund_id": source_fund_id, "target_fund_id": target_fund_id, "budget_month_id": budget_month_id,
                  "amount_cents": amount_cents, "occurred_on": occurred_on.isoformat(), "note": note, "actor_user_id": actor_user_id})
             if not replay:
-                if self.settings.plaid_enabled and month["month"] != household_today().strftime("%Y-%m"):
+                if self.settings.plaid_enabled and month["month"] != household_today(self.timezone_for_household(household)).strftime("%Y-%m"):
                     raise ValueError("Use the current budget month when changing live bank reserves")
                 if source["backing_account_id"] != target["backing_account_id"]:
                     raise ValueError("Funds must share the same backing account to move an earmark")
