@@ -43,6 +43,7 @@ public final class DemoModeStore {
                 .putLong("session_expires_at", reminderExpiry(response))
                 .putInt("current_user_id", user.optInt("id")).putString("current_user_name", user.optString("name"))
                 .putInt("household_id", household.optInt("id")).putString("household_name", household.optString("name"))
+                .putString("household_timezone", household.optString("timezone", ""))
                 .commit()) { encrypted.clear(); return false; }
         if (!mode.edit().putBoolean("enabled", true).putString("scope", scope).commit()) {
             encrypted.clear(); return false;

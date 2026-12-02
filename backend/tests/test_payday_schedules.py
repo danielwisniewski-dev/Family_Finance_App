@@ -6,6 +6,7 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
+from backend.tests.legacy_fixture import legacy_household
 from backend.app import migrations
 from backend.app.db import BudgetRepository
 from backend.app.hosted import Application
@@ -55,11 +56,11 @@ class PaydayScheduleApiTests(unittest.TestCase):
             repo = BudgetRepository(Path(directory) / "households.sqlite")
             with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:7]):
                 repo.initialize()
-            household = repo.create_household("Shared", [
+            household = legacy_household(repo, "Shared", [
                 {"name": "First", "username": "first", "password": "fixture-passphrase"},
                 {"name": "Second", "username": "second", "password": "fixture-passphrase"},
             ])
-            other = repo.create_household("Separate", [
+            other = legacy_household(repo, "Separate", [
                 {"name": "Third", "username": "third", "password": "fixture-passphrase"},
             ])
             month = repo.create_budget_month(household_id=household, month="2026-12",

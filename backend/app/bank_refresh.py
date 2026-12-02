@@ -35,17 +35,17 @@ def status_for_row(row, now=None):
     remaining = max(0, ceil((next_allowed-now).total_seconds())) if next_allowed else 0
     state = row["refresh_state"] if row else "idle"
     messages = {
-        "idle": "Request fresh bank data when transactions in USAA are missing after a normal Sync.",
-        "pending": "USAA refresh requested. Waiting for updated transactions to become available in Plaid.",
-        "unknown": "The request may have reached USAA. Use Sync to import available transactions before making another request.",
-        "checked": "Imported the latest transactions Plaid has made available. New USAA transactions can still take time to appear.",
+        "idle": "Request fresh bank data when transactions at your bank are missing after a normal Sync.",
+        "pending": "Bank refresh requested. Waiting for updated transactions to become available in Plaid.",
+        "unknown": "The request may have reached your bank. Use Sync to import available transactions before making another request.",
+        "checked": "Imported the latest transactions Plaid has made available. New bank transactions can still take time to appear.",
         "failed": "The bank refresh request was not accepted. Try again later.",
     }
     failures = {
-        "authorization": "USAA authorization needs attention. Use Reconnect USAA in Settings, then try again.",
+        "authorization": "Bank authorization needs attention. Use Reconnect in Settings, then try again.",
         "rate_limit": "Plaid is limiting fresh bank requests. Wait and try again later; normal Sync is still available.",
         "not_enabled": "Fresh bank requests are unavailable for this connection. Normal Sync is still available.",
-        "unavailable": "USAA could not accept the fresh-data request. Try again later; normal Sync is still available.",
+        "unavailable": "Your bank could not accept the fresh-data request. Try again later; normal Sync is still available.",
     }
     return {"state": state, "requested_at": row["refresh_requested_at"] if row else None,
             "checked_at": row["refresh_checked_at"] if row else None,
@@ -83,7 +83,8 @@ class BankRefreshMixin:
         # Use the existing Item. Neither Link nor public-token exchange belongs here.
         if not self.repository.settings.plaid_enabled:
             raise PlaidIntegrationError("Fresh bank requests are not enabled on this backend.")
-        with self.lock:
+        with self.lock_for_item(item_id):
+            self._sync_item(item_id)
             now = utc_now()
             with self.repository.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")

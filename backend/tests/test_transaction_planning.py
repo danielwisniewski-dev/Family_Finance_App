@@ -8,6 +8,7 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
+from backend.tests.legacy_fixture import legacy_household
 from backend.app.db import BudgetRepository
 from backend.app import migrations
 from backend.app.demo_data import create_demo_context
@@ -215,7 +216,7 @@ class TransactionPlanningTests(unittest.TestCase):
     def test_upgrade_preserves_version_five_money_and_defaults(self):
         old=BudgetRepository(self.repo.db_path.parent/'old.sqlite')
         with patch.object(migrations,'MIGRATIONS',migrations.MIGRATIONS[:5]): old.initialize()
-        household=old.create_household('Upgrade synthetic')
+        household=legacy_household(old, 'Upgrade synthetic')
         month=old.create_budget_month(household_id=household,month='2026-12')
         income=old.add_income(budget_month_id=month,name='Pay',kind='main',planned_cents=5000,received_cents=1234)
         old.initialize()

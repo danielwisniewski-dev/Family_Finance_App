@@ -13,6 +13,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.function.BooleanSupplier;
 
 public final class JsonHttpClient {
     private final String baseUrl;
@@ -49,19 +50,49 @@ public final class JsonHttpClient {
         return request("DELETE", path, null);
     }
 
+    void download(String path, OutputStream output, BooleanSupplier active) throws ApiException {
+        HttpURLConnection connection = null;
+        try {
+            connection = openConnection("GET", path, 60_000);
+            int status = connection.getResponseCode();
+            if (status != 200) throw ApiException.fromApiError(status, null, path);
+            try (InputStream input = connection.getInputStream()) {
+                byte[] buffer = new byte[16 * 1024];
+                long total = 0;
+                int count;
+                while (active.getAsBoolean() && (count = input.read(buffer)) != -1) {
+                    total += count;
+                    if (total > 128L * 1024 * 1024) throw new IOException("Export is too large.");
+                    if (!active.getAsBoolean()) break;
+                    output.write(buffer, 0, count);
+                }
+                if (!active.getAsBoolean()) throw new IOException("Household session changed.");
+            }
+        } catch (ApiException exception) {
+            throw exception;
+        } catch (IOException exception) {
+            throw new ApiException("The export could not finish. If a partial file was created, delete it and retry.", exception);
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    private HttpURLConnection openConnection(String method, String path, int readTimeout) throws IOException {
+        URL url = new URL(baseUrl + (demo ? "/demo" : "") + path);
+        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        connection.setInstanceFollowRedirects(false);
+        connection.setRequestMethod(method);
+        connection.setConnectTimeout(5_000);
+        connection.setReadTimeout(readTimeout);
+        connection.setRequestProperty("Accept", "application/json");
+        if (!bearerToken.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + bearerToken);
+        return connection;
+    }
+
     private JSONObject request(String method, String path, JSONObject payload) throws ApiException {
         HttpURLConnection connection = null;
         try {
-            URL url = new URL(baseUrl + (demo ? "/demo" : "") + path);
-            connection = (HttpURLConnection) url.openConnection();
-            connection.setInstanceFollowRedirects(false);
-            connection.setRequestMethod(method);
-            connection.setConnectTimeout(5_000);
-            connection.setReadTimeout(path.startsWith("/plaid/") ? 120_000 : 5_000);
-            connection.setRequestProperty("Accept", "application/json");
-            if (!bearerToken.isEmpty()) {
-                connection.setRequestProperty("Authorization", "Bearer " + bearerToken);
-            }
+            connection = openConnection(method, path, path.startsWith("/plaid/") ? 120_000 : 5_000);
             if (payload != null) {
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");

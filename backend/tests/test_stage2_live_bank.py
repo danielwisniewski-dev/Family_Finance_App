@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from backend.tests.legacy_fixture import legacy_household, legacy_session
 from backend.app.bank_data import bank_status, reconcile_bank
 from backend.app.db import BudgetRepository, transaction_detail_to_dict
 from backend.app.hosted import Application
@@ -335,9 +336,12 @@ class Stage2Tests(unittest.TestCase):
         try:
             self.assertEqual(request("POST","/plaid/link-token",{})[0],401)
             tokens=[request("POST","/auth/login",{"username":u,"password":"synthetic-password-"+u})[1]["token"] for u in ["one","two"]]
+            self.assertEqual(request("POST","/plaid/link-token",{},tokens[0])[0],403)
+            self.assertEqual(request("POST","/plaid/exchange-public-token",
+                {"budget_month_id":self.month,"public_token":"public-production-synthetic"},tokens[0])[0],403)
+            item_id = self.connect()
             self.assertEqual(request("POST","/plaid/link-token",{},tokens[0])[0],201)
-            status,linked=request("POST","/plaid/exchange-public-token",{"budget_month_id":self.month,"public_token":"public-production-synthetic"},tokens[0])
-            self.assertEqual(status,201,linked)
+            self.assertEqual(self.bank.calls[-1][1]["access_token"], "synthetic-bank-secret")
             self.assertTrue(request("GET",f"/budget-months/{self.month}/bank-status",token=tokens[1])[1]["connected"])
             tx=self.repo.list_budget_transactions(self.month)[0].transaction.id
             self.assertEqual(request("PATCH",f"/transactions/{tx}/category",{"category_id":self.food,"reviewed":True},tokens[1])[0],200)
@@ -356,7 +360,7 @@ class Stage2Tests(unittest.TestCase):
             self.assertEqual(request("GET",f"/budget-months/{other_month}/bank-status",token=tokens[0])[0],403)
             self.assertEqual(request("POST",f"/budget-months/{other_month}/bank-reconciliation",{"revision":state["revision"]},tokens[0])[0],403)
             self.bank.fail_sync=True
-            failure=request("POST","/plaid/sync",{"plaid_item_id":linked["plaid_item"]["id"],"sync_type":"transaction"},tokens[0])
+            failure=request("POST","/plaid/sync",{"plaid_item_id":item_id,"sync_type":"transaction"},tokens[0])
             self.assertFalse(failure[1]["success"])
             self.assertFalse(request("GET",f"/budget-months/{self.month}/bank-status",token=tokens[0])[1]["can_reconcile"])
         finally:
@@ -372,9 +376,9 @@ class LiveClientTests(unittest.TestCase):
             settings=RuntimeSettings(hosted=True,setup_code="s"*40,encryption_key="k"*40)
             repo=BudgetRepository(path,settings)
             with patch.object(migrations,"MIGRATIONS",migrations.MIGRATIONS[:2]): repo.initialize()
-            household=repo.create_household("Existing",[{"name":"one","username":"one","password":"synthetic-password-one"},{"name":"two","username":"two","password":"synthetic-password-two"}])
+            household=legacy_household(repo, "Existing",[{"name":"one","username":"one","password":"synthetic-password-one"},{"name":"two","username":"two","password":"synthetic-password-two"}])
             month=repo.create_budget_month(household_id=household,month="2026-09",included_account_balance_cents=12345)
-            auth=repo.authenticate_local_user("one","synthetic-password-one")
+            token=legacy_session(repo, "one")
             with repo.connect() as conn:
                 tables=[r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='schema_migrations'")]
                 columns={t:[r[1] for r in conn.execute('PRAGMA table_info("'+t+'")')] for t in tables}
@@ -386,8 +390,11 @@ class LiveClientTests(unittest.TestCase):
             with repo.connect() as conn:
                 after={t:[tuple(r) for r in conn.execute('SELECT '+','.join('"'+c+'"' for c in columns[t])+' FROM "'+t+'" ORDER BY rowid')] for t in tables}
                 self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0],migrations.LATEST_VERSION)
+            self.assertEqual(before.keys(), after.keys())
+            role = columns["users"].index("role")
+            before["users"] = [row[:role] + ("owner",) + row[role+1:] for row in before["users"]]
             self.assertEqual(before,after)
-            self.assertIsNotNone(repo.auth_context_for_token(auth["token"]))
+            self.assertIsNotNone(repo.auth_context_for_token(token))
             self.assertEqual(repo.get_summary(month,date(2026,9,12)).included_account_balance_cents,12345)
 
     def test_pagination_mutation_restarts_original_cursor_and_discards_partial_batch(self):

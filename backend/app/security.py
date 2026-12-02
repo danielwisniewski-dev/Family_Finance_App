@@ -56,6 +56,9 @@ class RuntimeSettings:
     encryption_key: str = field(default="", repr=False)
     session_seconds: int = 7 * 24 * 60 * 60
     plaid_enabled: bool = False
+    enrollment_enabled: bool = False
+    new_bank_links_enabled: bool = False
+    approved_institutions: frozenset[str] = frozenset()
 
     @classmethod
     def from_env(cls) -> "RuntimeSettings":
@@ -64,7 +67,11 @@ class RuntimeSettings:
             raise ValueError("FF_MODE must be local or hosted")
         settings = cls(hosted=mode == "hosted", setup_code=os.environ.get("FF_SETUP_CODE", ""),
                        encryption_key=os.environ.get("FF_ENCRYPTION_KEY", ""),
-                       plaid_enabled=os.environ.get("FF_PLAID_ENABLED", "false") == "true")
+                       plaid_enabled=os.environ.get("FF_PLAID_ENABLED", "false") == "true",
+                       enrollment_enabled=os.environ.get("FF_ENROLLMENT_ENABLED") == "true",
+                       new_bank_links_enabled=os.environ.get("FF_NEW_BANK_LINKS_ENABLED") == "true",
+                       approved_institutions=frozenset(x.strip() for x in
+                           os.environ.get("FF_APPROVED_PLAID_INSTITUTIONS", "").split(",") if x.strip()))
         if settings.hosted:
             ZoneInfo(os.environ.get("FF_TIMEZONE", "America/New_York"))
             if len(settings.setup_code) < 32 or len(settings.encryption_key) < 32:
@@ -77,11 +84,11 @@ class RuntimeSettings:
                 if (os.environ.get("PLAID_ENV") != "production"
                         or os.environ.get("FF_PLAID_TRIAL_CONFIRMED") != "true"
                         or not os.environ.get("PLAID_CLIENT_ID") or not os.environ.get("PLAID_SECRET")
-                        or not os.environ.get("PLAID_USAA_INSTITUTION_ID")
+                        or not (settings.approved_institutions or os.environ.get("PLAID_USAA_INSTITUTION_ID"))
                         or os.environ.get("PLAID_PRODUCTS", "transactions") != "transactions"
                         or os.environ.get("PLAID_COUNTRY_CODES", "US") != "US"
                         or os.environ.get("PLAID_REDIRECT_URI")):
-                    raise ValueError("Stage 2 requires verified Trial/USAA access, Transactions only, US, and native Android package registration")
+                    raise ValueError("Production banking requires verified Trial and institution access, US Transactions, and native Android registration")
             if os.environ.get("COACH_PROVIDER", "mock") != "mock" or os.environ.get("OPENAI_API_KEY"):
                 raise ValueError("Stage 1 hosted mode requires the mock coach without provider credentials")
         elif settings.plaid_enabled or os.environ.get("PLAID_ENV", "sandbox") != "sandbox":

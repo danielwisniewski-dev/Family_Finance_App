@@ -14,7 +14,8 @@ from typing import Any, Iterable, Iterator
 from .auth import hash_password, hash_session_token, new_session_token, verify_password
 from .migrations import migrate
 from .funds import FundRepositoryMixin, cash_context, fund_rows
-from .dates import household_today
+from .dates import default_timezone, household_today
+from .households import HouseholdRepositoryMixin
 from .payday_schedules import PaydayScheduleRepositoryMixin, household_schedules
 from .security import RateLimitError, RuntimeSettings, attempt_key
 from .domain import (
@@ -52,7 +53,7 @@ DUMMY_PASSWORD_HASH = hash_password(new_session_token())
 UNCHANGED = object()
 
 
-class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
+class BudgetRepository(HouseholdRepositoryMixin, FundRepositoryMixin, PaydayScheduleRepositoryMixin):
     def __init__(self, db_path: str | Path, settings: RuntimeSettings | None = None):
         self.db_path = Path(db_path)
         self.settings = settings or RuntimeSettings()
@@ -75,18 +76,23 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
 
     def initialize(self) -> None:
         with self.connect() as connection:
-            migrate(connection)
-            check = connection.execute("SELECT sealed_value FROM app_secret_checks WHERE name='encryption-key-v1'").fetchone()
-            if check is not None:
-                from .security import SecretError
-                if not self.token_box or self.token_box.open(check[0]) != "family-finance-key-check-v1":
-                    raise SecretError("The database requires its original encryption key")
-            if self.token_box:
-                for row in connection.execute("SELECT access_token FROM plaid_access_tokens"):
+            migrate(connection, before_commit=self._validate_encrypted_storage)
+
+    def _validate_encrypted_storage(self, connection):
+        check = connection.execute("SELECT sealed_value FROM app_secret_checks WHERE name='encryption-key-v1'").fetchone()
+        if check is not None:
+            from .security import SecretError
+            if not self.token_box or self.token_box.open(check[0]) != "family-finance-key-check-v1":
+                raise SecretError("The database requires its original encryption key")
+        if self.token_box:
+            for row in connection.execute("SELECT access_token FROM plaid_access_tokens"):
+                self.token_box.open(row[0])
+            if connection.execute("PRAGMA user_version").fetchone()[0] >= 11:
+                for row in connection.execute("SELECT sealed_link_token FROM bank_link_attempts WHERE sealed_link_token IS NOT NULL"):
                     self.token_box.open(row[0])
-                if check is None:
-                    connection.execute("INSERT INTO app_secret_checks(name,sealed_value) VALUES (?,?)",
-                                       ("encryption-key-v1", self.token_box.seal("family-finance-key-check-v1")))
+            if check is None:
+                connection.execute("INSERT INTO app_secret_checks(name,sealed_value) VALUES (?,?)",
+                                   ("encryption-key-v1", self.token_box.seal("family-finance-key-check-v1")))
 
     def consume_auth_attempt(self, identity: str, *, limit: int = 10, window: int = 300) -> None:
         now = int(time.time())
@@ -106,11 +112,15 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
 
     def revoke_session(self, token: str) -> None:
         with self.connect() as connection:
+            connection.execute("""UPDATE bank_link_attempts SET state='cancelled',sealed_link_token=NULL
+                WHERE state='started' AND session_id=(SELECT id FROM auth_sessions WHERE token_hash=?)
+                AND (purpose='repair' OR sealed_link_token IS NULL)""",
+                (hash_session_token(token),))
             connection.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (hash_session_token(token),))
 
     def create_household(self, name: str, spouses: Iterable[dict[str, str]] = ()) -> int:
         with self.connect() as connection:
-            household_id = insert_and_return_id(connection, "INSERT INTO households(name) VALUES (?)", (name,))
+            household_id = insert_and_return_id(connection, "INSERT INTO households(name,timezone) VALUES (?,?)", (name, default_timezone()))
             for spouse in spouses:
                 password_hash = spouse.get("password_hash")
                 if password_hash is None and spouse.get("password"):
@@ -126,7 +136,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
                         normalize_login(spouse.get("username")),
                         normalize_login(spouse.get("email")),
                         password_hash,
-                        spouse.get("role", "spouse"),
+                        spouse.get("role", "owner"),
                     ),
                 )
             return household_id
@@ -139,7 +149,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
         username: str,
         email: str | None,
         password: str,
-        role: str = "spouse",
+        role: str = "owner",
     ) -> int:
         with self.connect() as connection:
             self._require_household(connection, household_id)
@@ -171,12 +181,13 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
                 """
                 SELECT
                     u.*,
-                    h.name AS household_name
+                    h.name AS household_name, h.timezone
                 FROM users u
                 JOIN households h ON h.id = u.household_id
-                WHERE lower(u.username) = ? OR lower(u.email) = ?
+                JOIN login_identifiers i ON i.user_id=u.id
+                WHERE i.identifier=? AND u.removed_at IS NULL AND h.closed_at IS NULL AND h.recovery_hold=0
                 """,
-                (cleaned, cleaned),
+                (cleaned,),
             ).fetchall()
             if len(rows) != 1:
                 verify_password(password, DUMMY_PASSWORD_HASH)
@@ -184,19 +195,24 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
             row = rows[0]
             if not verify_password(password, row["password_hash"]):
                 return None
-            token = new_session_token()
-            expires_at = int(time.time()) + self.settings.session_seconds
-            connection.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (int(time.time()),))
-            connection.execute(
-                "INSERT INTO auth_sessions(user_id, token_hash, expires_at) VALUES (?, ?, ?)",
-                (row["id"], hash_session_token(token), expires_at),
-            )
-            return {
-                "token": token,
-                "expires_at": expires_at,
-                "user": safe_user_from_row(row),
-                "household": safe_household_from_user_row(row),
-            }
+            return self._new_login_session(connection, row)
+
+    def _new_login_session(self, connection, row):
+        token = new_session_token()
+        now = int(time.time())
+        expires_at = now + self.settings.session_seconds
+        connection.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now,))
+        connection.execute("INSERT INTO auth_sessions(user_id,token_hash,expires_at) VALUES (?,?,?)",
+                           (row["id"], hash_session_token(token), expires_at))
+        return {"token": token, "expires_at": expires_at, "user": safe_user_from_row(row),
+                "household": safe_household_from_user_row(row)}
+
+    def timezone_for_household(self, household_id):
+        with self.connect() as connection:
+            row = connection.execute("SELECT timezone FROM households WHERE id=?", (household_id,)).fetchone()
+        if row is None:
+            raise LookupError("Household not found")
+        return row["timezone"]
 
     def auth_context_for_token(self, token: str) -> dict[str, Any] | None:
         token = (token or "").strip()
@@ -207,11 +223,12 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
                 """
                 SELECT
                     u.*,
-                    h.name AS household_name
+                    h.name AS household_name, h.timezone, s.id AS session_id
                 FROM auth_sessions s
                 JOIN users u ON u.id = s.user_id
                 JOIN households h ON h.id = u.household_id
-                WHERE s.token_hash = ? AND s.expires_at > ?
+                WHERE s.token_hash = ? AND s.expires_at > ? AND u.removed_at IS NULL AND h.closed_at IS NULL
+                    AND h.recovery_hold=0
                 """,
                 (hash_session_token(token), int(time.time())),
             ).fetchone()
@@ -223,6 +240,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
             )
             return {
                 "user_id": int(row["id"]),
+                "session_id": int(row["session_id"]),
                 "household_id": int(row["household_id"]),
                 "user": safe_user_from_row(row),
                 "household": safe_household_from_user_row(row),
@@ -382,7 +400,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
             user_count = int(connection.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"])
             if household_count > 0 or user_count > 0:
                 raise PermissionError("Setup is only available before the app is initialized")
-            household_id = insert_and_return_id(connection, "INSERT INTO households(name) VALUES (?)", (household_name,))
+            household_id = insert_and_return_id(connection, "INSERT INTO households(name,timezone) VALUES (?,?)", (household_name, default_timezone()))
             user_rows: list[sqlite3.Row] = []
             for user in cleaned_users:
                 user_id = insert_and_return_id(
@@ -397,7 +415,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
                         user["username"],
                         user["email"],
                         hash_password(user["password"]),
-                        user["role"],
+                        "owner",
                     ),
                 )
                 user_rows.append(connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone())
@@ -426,7 +444,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
                 """
                 SELECT
                     u.*,
-                    h.name AS household_name
+                    h.name AS household_name, h.timezone
                 FROM users u
                 JOIN households h ON h.id = u.household_id
                 WHERE u.id = ?
@@ -453,7 +471,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
                 """
                 SELECT
                     u.*,
-                    h.name AS household_name
+                    h.name AS household_name, h.timezone
                 FROM users u
                 JOIN households h ON h.id = u.household_id
                 WHERE u.id = ?
@@ -467,7 +485,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
                 """
                 SELECT
                     u.*,
-                    h.name AS household_name
+                    h.name AS household_name, h.timezone
                 FROM users u
                 JOIN households h ON h.id = u.household_id
                 WHERE u.id = ?
@@ -507,7 +525,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
                 "UPDATE users SET password_hash = ? WHERE id = ?",
                 (hash_password(new_password), user_id),
             )
-            connection.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+            self._revoke_member_access(connection, user_id)
             self._insert_notification_event(
                 connection,
                 household_id=int(row["household_id"]),
@@ -529,6 +547,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
         actor_user_id: int,
         today: date,
         next_payday: date | None = None,
+        _connection: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         month = today.strftime("%Y-%m")
         starter_groups = (
@@ -539,7 +558,9 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
             ("Savings", ("Emergency Fund",)),
             ("Personal", ("Household Supplies", "Clothing", "Miscellaneous")),
         )
-        with self.connect() as connection:
+        with (nullcontext(_connection) if _connection is not None else self.connect()) as connection:
+            if _connection is None:
+                connection.execute("BEGIN IMMEDIATE")
             self._require_household(connection, household_id)
             month_count = int(
                 connection.execute(
@@ -930,11 +951,17 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
             return
         values.append(account_id)
         with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             if balance_cents is not None:
                 row = connection.execute("SELECT plaid_item_id FROM cash_accounts WHERE id=?", (account_id,)).fetchone()
                 if row and row[0] is not None:
                     raise ValueError("Connected balances must come from bank sync")
             if included_in_cash_reality is not None:
+                if included_in_cash_reality and connection.execute("""SELECT 1 FROM cash_accounts a
+                    JOIN plaid_items i ON i.id=a.plaid_item_id WHERE a.id=? AND
+                    (i.status='disconnected' OR i.disconnect_started_at IS NOT NULL OR i.recovery_hold=1)""",
+                    (account_id,)).fetchone():
+                    raise ValueError("This bank account is no longer available to include")
                 connection.execute("UPDATE bank_sync_state SET reconciled_at=NULL WHERE plaid_item_id IN (SELECT plaid_item_id FROM cash_accounts WHERE id=? AND included_in_cash_reality != ?)", (account_id, int(included_in_cash_reality)))
             connection.execute(
                 f"UPDATE cash_accounts SET {', '.join(assignments)} WHERE id = ?",
@@ -945,8 +972,10 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
         with self.connect() as connection:
             rows = connection.execute(
                 """SELECT a.* FROM cash_accounts a JOIN budget_months anchor ON anchor.id=a.budget_month_id
+                   LEFT JOIN plaid_items i ON i.id=a.plaid_item_id
                    WHERE (a.plaid_item_id IS NULL AND a.budget_month_id=?) OR
-                         (a.plaid_item_id IS NOT NULL AND anchor.household_id=(SELECT household_id FROM budget_months WHERE id=?)) ORDER BY a.id""",
+                         (i.status<>'disconnected' AND i.disconnect_started_at IS NULL AND i.recovery_hold=0
+                          AND anchor.household_id=(SELECT household_id FROM budget_months WHERE id=?)) ORDER BY a.id""",
                 (budget_month_id, budget_month_id),
             ).fetchall()
         return [account_from_row(row) for row in rows]
@@ -1091,7 +1120,8 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
     def require_plaid_item_access(self, plaid_item_id: int, household_id: int) -> None:
         with self.connect() as connection:
             row = connection.execute(
-                "SELECT id FROM plaid_items WHERE id = ? AND household_id = ?",
+                """SELECT id FROM plaid_items WHERE id=? AND household_id=? AND status<>'disconnected'
+                    AND disconnect_started_at IS NULL AND recovery_hold=0""",
                 (plaid_item_id, household_id),
             ).fetchone()
         if row is None:
@@ -1115,10 +1145,12 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
     ) -> int:
         with self.connect() as connection:
             existing = connection.execute(
-                "SELECT id FROM plaid_items WHERE plaid_item_id = ?",
+                "SELECT id,household_id FROM plaid_items WHERE plaid_item_id = ?",
                 (plaid_item_id,),
             ).fetchone()
             if existing is not None:
+                if existing["household_id"] != household_id:
+                    raise PermissionError("Bank connection cannot be reused")
                 connection.execute(
                     """
                     UPDATE plaid_items
@@ -1209,7 +1241,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
     def list_plaid_items(self, household_id: int) -> list[PlaidItemLine]:
         with self.connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM plaid_items WHERE household_id = ? ORDER BY id",
+                "SELECT * FROM plaid_items WHERE household_id = ? AND status <> 'disconnected' ORDER BY id",
                 (household_id,),
             ).fetchall()
         return [plaid_item_from_row(row) for row in rows]
@@ -1400,14 +1432,21 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
     ) -> TransactionUpsertResult:
         validate_integer_cents(amount_cents, "amount_cents")
         with (nullcontext(_connection) if _connection is not None else self.connect()) as connection:
+            if _connection is None:
+                connection.execute("BEGIN IMMEDIATE")
+            account = connection.execute("SELECT plaid_item_id FROM cash_accounts WHERE id=?", (cash_account_id,)).fetchone()
+            if account is None:
+                raise LookupError("Bank account not found")
+            matching_account = "t.cash_account_id=?" if account[0] is None else "a.plaid_item_id=?"
+            owner = cash_account_id if account[0] is None else account[0]
+            matching = f"""SELECT t.* FROM account_transactions t JOIN cash_accounts a ON a.id=t.cash_account_id
+                WHERE {matching_account} AND t.plaid_transaction_id=?"""
             existing = connection.execute(
-                "SELECT * FROM account_transactions WHERE plaid_transaction_id = ?",
-                (plaid_transaction_id,),
+                matching, (owner, plaid_transaction_id),
             ).fetchone()
             if existing is None and pending_transaction_id and not pending:
                 existing = connection.execute(
-                    "SELECT * FROM account_transactions WHERE plaid_transaction_id = ? AND pending = 1",
-                    (pending_transaction_id,),
+                    matching + " AND t.pending=1", (owner, pending_transaction_id),
                 ).fetchone()
             if existing is not None:
                 if existing["cash_account_id"] != cash_account_id:
@@ -1527,9 +1566,10 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
                    JOIN cash_accounts a ON a.id = t.cash_account_id
                    WHERE t.plaid_transaction_id = ? AND (? IS NULL OR a.plaid_item_id = ?)""",
                 (plaid_transaction_id, plaid_item_id, plaid_item_id),
-            ).fetchone()
-            if row is None:
+            ).fetchall()
+            if len(row) != 1:
                 return False
+            row = row[0]
             already_removed = bool(row["ignored"]) and row["ignored_reason"] == "Removed by Plaid sync"
             self._supersede_active_assignments(connection, int(row["id"]))
             connection.execute("DELETE FROM transaction_income WHERE transaction_id=?", (row["id"],))
@@ -1562,7 +1602,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
                   "removed_transactions": 0, "skipped_transactions": 0}
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            item = connection.execute("SELECT sync_cursor FROM plaid_items WHERE id = ?", (plaid_item_id,)).fetchone()
+            item = connection.execute("SELECT sync_cursor FROM plaid_items WHERE id=? AND status<>'disconnected' AND disconnect_started_at IS NULL", (plaid_item_id,)).fetchone()
             if item is None:
                 raise LookupError("Plaid item not found")
             if item["sync_cursor"] != expected_cursor:
@@ -1591,6 +1631,19 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
                    WHERE id = ?""", (next_cursor, plaid_item_id),
             )
         return counts
+
+    def retire_disconnected_pending(self, connection, item_id):
+        pending = connection.execute("""SELECT t.id FROM account_transactions t
+            JOIN cash_accounts a ON a.id=t.cash_account_id
+            WHERE a.plaid_item_id=? AND t.pending=1 AND t.ignored=0""", (item_id,)).fetchall()
+        for row in pending:
+            transaction_id = row["id"]
+            self._supersede_active_assignments(connection, transaction_id)
+            connection.execute("""UPDATE account_transactions
+                SET ignored=1,ignored_reason='Pending when bank disconnected',updated_at=CURRENT_TIMESTAMP
+                WHERE id=?""", (transaction_id,))
+            self._record_transaction_event(connection, transaction_id=transaction_id,
+                                           event_type="pending_bank_disconnected")
 
     def list_transactions(self, cash_account_id: int) -> list[TransactionLine]:
         with self.connect() as connection:
@@ -3336,7 +3389,7 @@ class BudgetRepository(FundRepositoryMixin, PaydayScheduleRepositoryMixin):
         user_id: int,
     ) -> None:
         row = connection.execute(
-            "SELECT id FROM users WHERE id = ? AND household_id = ?",
+            "SELECT id FROM users WHERE id = ? AND household_id = ? AND removed_at IS NULL",
             (user_id, household_id),
         ).fetchone()
         if row is None:
@@ -3971,6 +4024,8 @@ def safe_household_from_user_row(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": int(row["household_id"]),
         "name": row["household_name"],
+        "timezone": row["timezone"],
+        "today": household_today(row["timezone"]).isoformat(),
     }
 
 
@@ -4160,26 +4215,27 @@ def summary_to_dict(summary: BudgetSummary) -> dict[str, Any]:
 
 
 def account_to_dict(account: AccountLine) -> dict[str, Any]:
-    return asdict(account)
+    payload = asdict(account)
+    payload.pop("plaid_account_id")
+    return payload
 
 
 def plaid_item_to_public_dict(item: PlaidItemLine) -> dict[str, Any]:
     return {
         "id": item.id,
         "household_id": item.household_id,
-        "plaid_item_id": item.plaid_item_id,
-        "institution_id": item.institution_id,
         "institution_name": item.institution_name,
         "status": item.status,
         # Older databases may contain unredacted provider error text.
         "last_error_code": "PLAID_SYNC_FAILED" if item.last_error_code or item.last_error_message else None,
-        "last_error_message": "Plaid sync failed. Retry or reconnect this Sandbox bank connection."
+        "last_error_message": "Bank sync failed. Retry or reconnect your bank."
         if item.last_error_code or item.last_error_message else None,
     }
 
 
 def transaction_to_dict(transaction: TransactionLine) -> dict[str, Any]:
     payload = asdict(transaction)
+    payload.pop("plaid_transaction_id")
     payload["occurred_on"] = transaction.occurred_on.isoformat()
     return payload
 
@@ -4189,10 +4245,19 @@ def assignment_to_dict(assignment: TransactionCategoryAssignment) -> dict[str, A
 
 
 def transaction_detail_to_dict(detail: TransactionDetail) -> dict[str, Any]:
+    events = []
+    for event in detail.audit_events:
+        safe_event = dict(event)
+        if safe_event["metadata"]:
+            metadata = json.loads(safe_event["metadata"])
+            for key in ("plaid_transaction_id", "pending_transaction_id"):
+                metadata.pop(key, None)
+            safe_event["metadata"] = json_dumps(metadata)
+        events.append(safe_event)
     return {
         "transaction": transaction_to_dict(detail.transaction),
         "assignments": [assignment_to_dict(assignment) for assignment in detail.assignments],
-        "audit_events": [dict(event) for event in detail.audit_events],
+        "audit_events": events,
         "final_category_id": detail.final_category_id,
         "categorization_status": detail.categorization_status,
         "needs_review": detail.needs_review,

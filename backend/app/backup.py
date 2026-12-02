@@ -16,6 +16,7 @@ from .migrations import LATEST_VERSION
 from .security import SecretBox
 
 MAX_DATABASE_BYTES = 64 * 1024 * 1024
+DATABASE_WARNING_BYTES = 48 * 1024 * 1024
 MAX_BACKUP_STORAGE_BYTES = 224 * 1024 * 1024
 HEADER = b"FAMILY-FINANCE-BACKUP-1\n"
 
@@ -69,7 +70,7 @@ def create_backup(db_path: Path, destination: Path, key: str) -> Path:
     return destination
 
 
-def restore_backup(source: Path, destination: Path, key: str) -> Path:
+def restore_backup(source: Path, destination: Path, key: str, *, for_recovery=False) -> Path:
     if source.stat().st_size > MAX_DATABASE_BYTES * 2:
         raise RuntimeError("Backup exceeds the supported size")
     encrypted = source.read_bytes()
@@ -82,13 +83,52 @@ def restore_backup(source: Path, destination: Path, key: str) -> Path:
     try:
         connection.deserialize(plaintext)
         check_database(connection)
-        # Old sessions must never be resurrected by recovery.
+        if for_recovery:
+            from .migrations import migrate
+            connection.execute("PRAGMA foreign_keys=ON")
+            migrate(connection)
+            connection.execute("PRAGMA secure_delete=ON")
+            # Passwords and active consent may have been superseded since this
+            # archive. Reissue credentials only after review of later events.
+            connection.execute("UPDATE households SET recovery_hold=1 WHERE closed_at IS NULL")
+            connection.execute("UPDATE users SET password_hash=NULL")
+            connection.execute("UPDATE plaid_items SET recovery_hold=1 WHERE status<>'disconnected'")
+            connection.execute("""UPDATE cash_accounts SET included_in_cash_reality=0,last_balance_synced_at=NULL
+                WHERE plaid_item_id IN (SELECT id FROM plaid_items WHERE recovery_hold=1)""")
+            connection.execute("""UPDATE bank_sync_state SET balance_error=1,transaction_error=1,reconciled_at=NULL
+                WHERE plaid_item_id IN (SELECT id FROM plaid_items WHERE recovery_hold=1)""")
         connection.execute("DELETE FROM auth_sessions")
+        if connection.execute("PRAGMA user_version").fetchone()[0] >= 10:
+            connection.execute("""UPDATE access_codes SET revoked_at=CURRENT_TIMESTAMP
+                WHERE redeemed_at IS NULL AND revoked_at IS NULL""")
+        if connection.execute("PRAGMA user_version").fetchone()[0] >= 11:
+            connection.execute("""UPDATE bank_link_attempts SET state='cancelled',sealed_link_token=NULL
+                WHERE state='started' AND (purpose='repair' OR sealed_link_token IS NULL)""")
         connection.commit()
+        check_database(connection)
         write_new_file(destination, connection.serialize())
     finally:
         connection.close()
     return destination
+
+
+def verify_backup(source: Path, key: str) -> None:
+    """Authenticate an isolated restore and test recoverability without a provider call."""
+    with tempfile.TemporaryDirectory(prefix="ledger-backup-check-") as temporary:
+        database = restore_backup(source, Path(temporary) / "verify.sqlite", key)
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+            box = SecretBox(key, "plaid-tokens")
+            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "app_secret_checks" in tables:
+                check = connection.execute("SELECT sealed_value FROM app_secret_checks WHERE name='encryption-key-v1'").fetchone()
+                if check is not None and box.open(check[0]) != "family-finance-key-check-v1":
+                    raise ValueError("The database requires its original encryption key")
+            if "plaid_access_tokens" in tables:
+                for token, in connection.execute("SELECT access_token FROM plaid_access_tokens"):
+                    box.open(token)
+            if "bank_link_attempts" in tables:
+                for token, in connection.execute("SELECT sealed_link_token FROM bank_link_attempts WHERE sealed_link_token IS NOT NULL"):
+                    box.open(token)
 
 
 class BackupScheduler:
@@ -97,13 +137,18 @@ class BackupScheduler:
         self.stop_event = threading.Event()
         self.last_success = 0.0
         self.failed = False
+        self.capacity_warning = False
 
     def snapshot(self):
+        with closing(sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True)) as source:
+            size = source.execute("PRAGMA page_count").fetchone()[0] * source.execute("PRAGMA page_size").fetchone()[0]
+        if size >= DATABASE_WARNING_BYTES and not self.capacity_warning:
+            print("Database has reached 48 MiB. Review capacity before the 64 MiB backup limit.", flush=True)
+        self.capacity_warning = size >= DATABASE_WARNING_BYTES
         name = "backup-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex + ".ffbackup"
         path = create_backup(self.db_path, self.directory / name, self.key)
         # Authenticate and validate a restore before considering a backup successful.
-        with tempfile.TemporaryDirectory() as temporary:
-            restore_backup(path, Path(temporary) / "verify.sqlite", self.key)
+        verify_backup(path, self.key)
         self.last_success, self.failed = time.time(), False
         stored_bytes = 0
         snapshots = sorted((p for p in self.directory.glob("backup-*.ffbackup") if p.is_file() and not p.is_symlink()),
@@ -136,14 +181,20 @@ class BackupScheduler:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["create", "restore"])
+    parser.add_argument("action", choices=["create", "restore", "verify"])
     parser.add_argument("--source", type=Path, required=True)
-    parser.add_argument("--destination", type=Path, required=True)
+    parser.add_argument("--destination", type=Path)
     args = parser.parse_args()
+    if args.action != "verify" and args.destination is None:
+        parser.error("--destination is required to create or restore a backup")
     try:
         key = os.environ.get("FF_ENCRYPTION_KEY", "")
-        operation = create_backup if args.action == "create" else restore_backup
-        operation(args.source, args.destination, key)
+        if args.action == "create":
+            create_backup(args.source, args.destination, key)
+        elif args.action == "restore":
+            restore_backup(args.source, args.destination, key, for_recovery=True)
+        else:
+            verify_backup(args.source, key)
     except Exception:
         parser.exit(1, "Backup operation failed. Check the key, file paths, database version, and integrity. Existing files were not overwritten.\n")
     print("Backup operation completed; existing files were not overwritten.")

@@ -57,6 +57,34 @@ public final class SecureSessionStore {
         preferences.edit().clear().commit();
     }
 
+    public boolean saveBankAttempt(String value, String origin, String sessionToken) {
+        try {
+            String encrypted = SessionCipher.encrypt(key(), value, bankAttemptBinding(origin, sessionToken));
+            return preferences.edit().putString("bank_attempt", encrypted).commit();
+        } catch (Exception exception) {
+            return false;
+        }
+    }
+
+    public String loadBankAttempt(String origin, String sessionToken) {
+        String sealed = preferences.getString("bank_attempt", "");
+        if (sealed.isEmpty() || sessionToken.isEmpty()) return "";
+        try {
+            return SessionCipher.decrypt(key(), sealed, bankAttemptBinding(origin, sessionToken));
+        } catch (Exception exception) {
+            clearBankAttempt();
+            return "";
+        }
+    }
+
+    public void clearBankAttempt() {
+        preferences.edit().remove("bank_attempt").commit();
+    }
+
+    private String bankAttemptBinding(String origin, String sessionToken) {
+        return boundOrigin(origin) + "|bank-attempt|" + sessionToken;
+    }
+
     private String boundOrigin(String origin) {
         // Preserve existing real sessions; demo ciphertext is additionally bound to its unique scope.
         return "real".equals(scope) ? origin : origin + "|" + scope;

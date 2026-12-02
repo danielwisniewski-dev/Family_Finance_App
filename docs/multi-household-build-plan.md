@@ -6,7 +6,7 @@ Daniel chose one shared, privately hosted Ledger service. He is a trusted infras
 
 Build this as **one release on one feature branch, with one PR against `main`**. The sections below are checkpoints within that branch. Use local backends, disposable databases, and debug APKs throughout development. Finish and verify the entire implementation before updating the production backend or packaging the signed family APK. Roll out the backward-compatible backend first, then distribute the signed APK, then enable a pilot household.
 
-The original review was read-only. All implementation, migration rehearsals, tests, and rollout checks below are pending. This handoff records product decisions. Commit, merge, production deployment, signed delivery, and live bank activity follow Daniel's release approvals.
+This handoff records product decisions and rollout gates. The local implementation targets Ledger 1.0.0 (Android code 10, schema 11). See the [operations runbook](multi-household-operations.md) for the permission model, migration, support and verification record. Commit, merge, production deployment, signed delivery, and live bank activity follow Daniel's release approvals.
 
 ## What a successful release looks like
 
@@ -18,7 +18,7 @@ The release covers U.S. dollar checking and savings, the existing Transactions i
 
 ## Starting point in the repository
 
-Use the prepared worktree at `work/multi-household-upgrade` within the original project workspace and branch `codex/multi-household-upgrade`. Its source baseline is GitHub `main` at `f5fdc13`, the [merge of PR #25](https://github.com/danielwisniewski-dev/Family_Finance_App/pull/25). The checkout contains Ledger 0.9.0, Android version code 9 and backend schema 9. Run Git, backend, and Android commands from this worktree. The original checkout contains separate local work and the original signing materials.
+Use the prepared worktree at `work/multi-household-upgrade` within the original project workspace and branch `codex/multi-household-upgrade`. Its source baseline is Ledger 0.9.0 (Android code 9, schema 9) at `f5fdc13`, the [merge of PR #25](https://github.com/danielwisniewski-dev/Family_Finance_App/pull/25). Run Git, backend, and Android commands from this worktree. The original checkout contains separate local work and the original signing materials.
 
 Read [AGENTS.md](../AGENTS.md), the [product plan](project-plan.md), [demo parity plan](demo-mode-plan.md), [Stage 2 bank integration record](stage-2-usaa-plaid.md), and [Ledger 0.9.0 release record](ledger-0.9.0-release.md). The release record describes the schema additions and existing tests. Verify the actual deployed revision, schema, and installed client before rollout. Use the [0.8.0 release record](ledger-0.8.0-release.md) for older-client compatibility and recovery history.
 

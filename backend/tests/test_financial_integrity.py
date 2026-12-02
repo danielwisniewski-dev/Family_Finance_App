@@ -271,9 +271,12 @@ class FinancialIntegrityTests(unittest.TestCase):
     def test_item_scoped_removal_and_account_identity_are_enforced(self) -> None:
         transaction = self.save(self.snapshot())
         self.repo.assign_transaction_category(transaction_id=transaction, category_id=self.food)
-        other_item = self.repo.create_plaid_item(household_id=self.household, plaid_item_id="other-item", access_token_ref="other-ref")
+        other_household = self.repo.create_household("Other household")
+        other_item = self.repo.create_plaid_item(household_id=other_household,
+                                               plaid_item_id="other-item", access_token_ref="other-ref")
         self.assertFalse(self.repo.mark_plaid_transaction_removed("purchase", plaid_item_id=other_item))
-        other_account = self.repo.add_cash_account(budget_month_id=self.month, name="Other", account_type="checking", balance_cents=1)
+        other_account = self.repo.upsert_connected_account(budget_month_id=self.month, plaid_item_id=self.item,
+            plaid_account_id="other-account", name="Other", account_type="checking", balance_cents=1)
         values = asdict(self.snapshot())
         values.pop("plaid_account_id")
         with self.assertRaisesRegex(ValueError, "another account"):
